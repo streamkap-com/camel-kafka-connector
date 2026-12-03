@@ -22,7 +22,7 @@ metadata:
     camel.apache.org/kamelet.type: "sink"
   annotations:
     camel.apache.org/kamelet.support.level: "Stable"
-    camel.apache.org/catalog.version: "4.14.0"
+    camel.apache.org/catalog.version: "4.22.0"
     camel.apache.org/kamelet.group: "ElasticSearch"
     camel.apache.org/kamelet.namespace: "Search"
     camel.apache.org/provider: "Apache Software Foundation"
@@ -30,20 +30,7 @@ metadata:
 spec:
   definition:
     title: "ElasticSearch Index Sink"
-    description: |-
-      Stores JSON-formatted data into ElasticSearch.
-
-      The input data must be formatted in JSON according to the requirements of the index. 
-
-      If you specify the `certificate` property, you must base64 encode it before you pass it as a parameter.
-      
-      In the header, you can set the following properties:
-
-      - `indexId` / `ce-indexid`: The index ID for ElasticSearch.
-      
-      - `indexName` / `ce-indexname`: The index name for ElasticSearch.
-      
-      If you do not set a property in the header, the Kamelet uses the exchange ID for the index setting.
+    description: Stores JSON-formatted data into ElasticSearch.
     required:
       - clusterName
       - hostAddresses
@@ -113,24 +100,24 @@ spec:
           - simple: "${header[indexId]}"
             steps:
             - setHeader:
-                name: "indexId"
+                name: "CamelElasticsearchIndexId"
                 simple: "${header[indexId]}"
           - simple: "${header[ce-indexid]}"
             steps:
             - setHeader:
-                name: "indexId"
+                name: "CamelElasticsearchIndexId"
                 simple: "${header[ce-indexid]}"
       - choice:
           when:
           - simple: "${header[indexName]}"
             steps:
             - setHeader:
-                name: "indexName"
+                name: "CamelElasticsearchIndexName"
                 simple: "${header[indexName]}"
           - simple: "${header[ce-indexname]}"
             steps:
             - setHeader:
-                name: "indexName"
+                name: "CamelElasticsearchIndexName"
                 simple: "${header[ce-indexname]}"
       - unmarshal:
           json: {}

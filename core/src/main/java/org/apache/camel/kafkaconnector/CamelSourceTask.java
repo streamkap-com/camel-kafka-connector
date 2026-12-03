@@ -23,6 +23,7 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.camel.CamelContext;
 import org.apache.camel.Exchange;
@@ -68,6 +69,10 @@ public class CamelSourceTask extends SourceTask {
     protected String camelMessageHeaderKey;
     protected LoggingLevel loggingLevel = LoggingLevel.OFF;
     protected Exchange[] exchangesWaitingForAck;
+    // One entry per claim check, but all the claim checks derived from the same exchange share a single counter, so
+    // the exchange's unit of work is only completed once every record produced from it has been committed.
+    // Subclasses that fill exchangesWaitingForAck themselves leave this null, which acknowledges on the first commit.
+    private AtomicInteger[] pendingCommitsWaitingForAck;
     //the assumption is that at most 1 thread is running poll() method and at most 1 thread is running commitRecord()
     protected SpscArrayQueue<Integer> freeSlots;
     protected boolean mapProperties;
@@ -120,6 +125,7 @@ public class CamelSourceTask extends SourceTask {
             final String headersRemovePattern = config.getString(CamelSourceConnectorConfig.CAMEL_CONNECTOR_REMOVE_HEADERS_PATTERN_CONF);
             mapProperties = config.getBoolean(CamelSourceConnectorConfig.CAMEL_CONNECTOR_MAP_PROPERTIES_CONF);
             mapHeaders = config.getBoolean(CamelSinkConnectorConfig.CAMEL_CONNECTOR_MAP_HEADERS_CONF);
+            final boolean dumpRoutes = config.getBoolean(CamelSourceConnectorConfig.CAMEL_CONNECTOR_DUMP_ROUTES_CONF);
 
             topics = config.getString(CamelSourceConnectorConfig.TOPIC_CONF).split(",");
 
@@ -138,6 +144,7 @@ public class CamelSourceTask extends SourceTask {
             });
             //needs to be done like this because freeSlots capacity is rounded to the next power of 2 of maxNotCommittedRecords
             exchangesWaitingForAck = new Exchange[freeSlots.capacity()];
+            pendingCommitsWaitingForAck = new AtomicInteger[freeSlots.capacity()];
 
             CamelContext camelContext = new DefaultCamelContext();
             // componentSchema can legitimately be null in case of kamelet connectors, in that case KAMELET_SOURCE_TEMPLATE_PARAMETERS_PREFIX + "fromUrl" property is ignored
@@ -152,7 +159,12 @@ public class CamelSourceTask extends SourceTask {
                 actualProps.put(KAMELET_SOURCE_TEMPLATE_PARAMETERS_PREFIX + "fromUrl", remoteUrl);
             }
 
-            cms = CamelKafkaConnectMain.builder(getSourceKamelet(), localUrl)
+            String sourceKamelet = getSourceKamelet();
+            if (DEFAULT_KAMELET_CKC_SOURCE.equals(sourceKamelet)) {
+                sourceKamelet = config.getString(CamelSourceConnectorConfig.CAMEL_SOURCE_KAMELET_CONF);
+            }
+
+            cms = CamelKafkaConnectMain.builder(sourceKamelet, localUrl)
                 .withProperties(actualProps)
                 .withUnmarshallDataFormat(unmarshaller)
                 .withMarshallDataFormat(marshaller)
@@ -171,6 +183,7 @@ public class CamelSourceTask extends SourceTask {
                 .withIdempotentRepositoryKafkaMaxCacheSize(idempotentRepositoryKafkaMaxCacheSize)
                 .withIdempotentRepositoryKafkaPollDuration(idempotentRepositoryKafkaPollDuration)
                 .withHeadersExcludePattern(headersRemovePattern)
+                .withDumpRoutes(dumpRoutes)
                 .build(camelContext);
 
             consumer = cms.getCamelContext().getEndpoint(localUrl).createPollingConsumer();
@@ -184,6 +197,7 @@ public class CamelSourceTask extends SourceTask {
         }
     }
 
+    @Deprecated
     protected String getSourceKamelet() {
         return DEFAULT_KAMELET_CKC_SOURCE;
     }
@@ -211,9 +225,7 @@ public class CamelSourceTask extends SourceTask {
             LOG.debug("Received Exchange {} with Message {} from Endpoint {}", exchange.getExchangeId(),
                     exchange.getMessage().getMessageId(), exchange.getFromEndpoint());
 
-            // TODO: see if there is a better way to use sourcePartition
-            // an sourceOffset
-            Map<String, String> sourcePartition = Collections.singletonMap("filename", exchange.getFromEndpoint().toString());
+            Map<String, String> sourcePartition = Collections.singletonMap("endpoint", exchange.getFromEndpoint().toString());
             Map<String, String> sourceOffset = Collections.singletonMap("position", exchange.getExchangeId());
 
             final Object messageHeaderKey = camelMessageHeaderKey != null ? exchange.getMessage().getHeader(camelMessageHeaderKey) : null;
@@ -230,6 +242,9 @@ public class CamelSourceTask extends SourceTask {
                 // reset to be sure that the cache is ready to be used before sending it in the record (could be useful for SMTs)
                 sc.reset();
             }
+            // every record below is produced from this one exchange; it may only be acknowledged towards the external
+            // system after the last of them has been committed
+            AtomicInteger pendingCommits = new AtomicInteger(topics.length);
             for (String singleTopic : topics) {
                 CamelSourceRecord camelRecord = new CamelSourceRecord(sourcePartition, sourceOffset, singleTopic, null, messageKeySchema,
                         messageHeaderKey, messageBodySchema, messageBodyValue, timestamp);
@@ -250,6 +265,7 @@ public class CamelSourceTask extends SourceTask {
                 Integer claimCheck = freeSlots.remove();
                 camelRecord.setClaimCheck(claimCheck);
                 exchangesWaitingForAck[claimCheck] = exchange;
+                pendingCommitsWaitingForAck[claimCheck] = pendingCommits;
                 LOG.debug("Record: {}, containing data from exchange: {}, is associated with claim check number: {}", camelRecord, exchange, claimCheck);
                 records.add(camelRecord);
             }
@@ -263,18 +279,29 @@ public class CamelSourceTask extends SourceTask {
     @Override
     public void commitRecord(SourceRecord record, RecordMetadata metadata) {
         LOG.debug("Committing record: {} with metadata: {}", record, metadata);
-        ///XXX: this should be a safe cast please see: https://issues.apache.org/jira/browse/KAFKA-12391
+        if (!(record instanceof CamelSourceRecord)) {
+            throw new IllegalArgumentException("Expected CamelSourceRecord but got " + record.getClass().getName());
+        }
         Integer claimCheck = ((CamelSourceRecord)record).getClaimCheck();
         LOG.debug("Committing record with claim check number: {}", claimCheck);
         Exchange correlatedExchange = exchangesWaitingForAck[claimCheck];
+        AtomicInteger pendingCommits = pendingCommitsWaitingForAck[claimCheck];
         try {
-            UnitOfWorkHelper.doneSynchronizations(correlatedExchange, correlatedExchange.getExchangeExtension().handoverCompletions());
-            LOG.debug("Record with claim check number: {} committed.", claimCheck);
+            // With more than one configured topic a single exchange produces one record per topic. Completing the unit
+            // of work acknowledges the message towards the external system, so it must wait for the last of them.
+            if (pendingCommits == null || pendingCommits.decrementAndGet() <= 0) {
+                UnitOfWorkHelper.doneSynchronizations(correlatedExchange, correlatedExchange.getExchangeExtension().handoverCompletions());
+                LOG.debug("Record with claim check number: {} committed, exchange acknowledged.", claimCheck);
+            } else {
+                LOG.debug("Record with claim check number: {} committed, {} record(s) from the same exchange still pending.",
+                        claimCheck, pendingCommits.get());
+            }
         } catch (Throwable t) {
             LOG.error("Exception during Unit Of Work completion: {} caused by: {}", t.getMessage(), t.getCause());
             throw new RuntimeException(t);
         } finally {
             exchangesWaitingForAck[claimCheck] = null;
+            pendingCommitsWaitingForAck[claimCheck] = null;
             freeSlots.add(claimCheck);
             LOG.debug("Claim check number: {} freed.", claimCheck);
         }
@@ -355,8 +382,6 @@ public class CamelSourceTask extends SourceTask {
             } else if (value instanceof Date) {
                 record.headers().addTimestamp(keyCamelHeader, (Date)value);
             } else if (value instanceof BigDecimal) {
-                //XXX: kafka connect configured header converter takes care of the encoding,
-                //default: org.apache.kafka.connect.storage.SimpleHeaderConverter
                 record.headers().addDecimal(keyCamelHeader, (BigDecimal)value);
             } else if (value instanceof Double) {
                 record.headers().addDouble(keyCamelHeader, (double)value);
@@ -375,6 +400,13 @@ public class CamelSourceTask extends SourceTask {
     private String getLocalUrlWithPollingOptions(long pollingConsumerQueueSize, long pollingConsumerBlockTimeout, boolean pollingConsumerBlockWhenFull) {
         return LOCAL_URL + "?pollingConsumerQueueSize=" + pollingConsumerQueueSize + "&pollingConsumerBlockTimeout=" + pollingConsumerBlockTimeout
                + "&pollingConsumerBlockWhenFull=" + pollingConsumerBlockWhenFull;
+    }
+
+    /**
+     * The exchange a record's claim check refers to, while it is waiting to be committed. Visible for testing.
+     */
+    Exchange getExchangeWaitingForAck(int claimCheck) {
+        return exchangesWaitingForAck[claimCheck];
     }
 
     CamelKafkaConnectMain getCms() {

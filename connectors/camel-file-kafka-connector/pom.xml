@@ -22,7 +22,7 @@
   <parent>
     <groupId>org.apache.camel.kafkaconnector</groupId>
     <artifactId>connectors</artifactId>
-    <version>4.15.0-SNAPSHOT</version>
+    <version>4.22.0</version>
   </parent>
   <artifactId>camel-file-kafka-connector</artifactId>
   <name>Camel-Kafka-Connector :: file</name>
@@ -48,6 +48,13 @@
       <groupId>commons-io</groupId>
       <artifactId>commons-io</artifactId>
       <version>${commons-io-version}</version>
+    </dependency>
+    <!-- Test scope; version managed by junit-bom via camel-parent. Kept outside the generated
+         block below so the connector generator does not overwrite it. -->
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <scope>test</scope>
     </dependency>
     <!--START OF GENERATED CODE-->
     <dependency>

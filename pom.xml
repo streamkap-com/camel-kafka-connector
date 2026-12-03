@@ -23,12 +23,12 @@
     <parent>
         <groupId>org.apache.camel</groupId>
         <artifactId>camel-dependencies</artifactId>
-        <version>4.14.0</version>
+        <version>4.22.0</version>
     </parent>
 
     <groupId>org.apache.camel.kafkaconnector</groupId>
     <artifactId>camel-kafka-connector-aggregator</artifactId>
-    <version>4.15.0-SNAPSHOT</version>
+    <version>4.22.0</version>
     <packaging>pom</packaging>
 
     <name>Camel-Kafka-Connector :: Root</name>
@@ -39,7 +39,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven-gpg-plugin.version>1.6</maven-gpg-plugin.version>
         <maven-deploy-plugin.version>3.1.2</maven-deploy-plugin.version>
-        <maven-surefire-plugin.version>3.2.5</maven-surefire-plugin.version>
+        <maven-surefire-plugin.version>3.5.5</maven-surefire-plugin.version>
         <maven-javadoc-plugin.version>3.6.3</maven-javadoc-plugin.version>
         <maven-assembly-plugin.version>3.7.1</maven-assembly-plugin.version>
         <maven-source-plugin.version>3.3.1</maven-source-plugin.version>
@@ -94,10 +94,10 @@
     </mailingLists>
 
     <scm>
-        <connection>scm:git:http://gitbox.apache.org/repos/asf/camel-kafka-connector.git</connection>
+        <connection>scm:git:https://gitbox.apache.org/repos/asf/camel-kafka-connector.git</connection>
         <developerConnection>scm:git:https://gitbox.apache.org/repos/asf/camel-kafka-connector.git</developerConnection>
         <url>https://gitbox.apache.org/repos/asf?p=camel-kafka-connector.git;a=summary</url>
-        <tag>HEAD</tag>
+        <tag>camel-kafka-connector-aggregator-4.22.0</tag>
     </scm>
 
     <issueManagement>
@@ -239,6 +239,23 @@
                     <configuration>
                         <failIfNoTests>false</failIfNoTests>
                     </configuration>
+                    <dependencies>
+                        <dependency>
+                            <groupId>org.junit.platform</groupId>
+                            <artifactId>junit-platform-launcher</artifactId>
+                            <version>${junit6-jupiter-version}</version>
+                        </dependency>
+                        <dependency>
+                            <groupId>org.junit.platform</groupId>
+                            <artifactId>junit-platform-engine</artifactId>
+                            <version>${junit6-jupiter-version}</version>
+                        </dependency>
+                        <dependency>
+                            <groupId>org.junit.platform</groupId>
+                            <artifactId>junit-platform-commons</artifactId>
+                            <version>${junit6-jupiter-version}</version>
+                        </dependency>
+                    </dependencies>
                 </plugin>
             </plugins>
         </pluginManagement>

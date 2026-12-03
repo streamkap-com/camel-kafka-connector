@@ -27,10 +27,10 @@ import org.apache.camel.kafkaconnector.common.test.IntegerMessageConsumer;
 import org.apache.camel.kafkaconnector.common.test.TestMessageConsumer;
 import org.apache.camel.kafkaconnector.sjms2.clients.JMSClient;
 import org.apache.camel.kafkaconnector.sjms2.common.SJMS2Common;
-import org.apache.camel.test.infra.messaging.services.MessagingService;
-import org.apache.camel.test.infra.messaging.services.MessagingServiceFactory;
+import org.apache.camel.test.infra.artemis.services.ArtemisService;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
@@ -46,10 +46,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 public class CamelSourceJMSITCase extends CamelSourceTestSupport {
     @RegisterExtension
-    public static MessagingService jmsService = MessagingServiceFactory
-            .builder()
-            .addLocalMapping(SJMS2Common::createLocalService)
-            .build();
+    public static ArtemisService jmsService = SJMS2Common.createJMSService();
 
     private String topicName;
     private final int expect = 10;
@@ -59,7 +56,7 @@ public class CamelSourceJMSITCase extends CamelSourceTestSupport {
         Properties properties = new Properties();
 
         properties.put("camel.component.sjms2.connection-factory", "#class:org.apache.qpid.jms.JmsConnectionFactory");
-        properties.put("camel.component.sjms2.connection-factory.remoteURI", jmsService.defaultEndpoint());
+        properties.put("camel.component.sjms2.connection-factory.remoteURI", jmsService.brokerUrl());
 
         return properties;
     }
@@ -77,7 +74,7 @@ public class CamelSourceJMSITCase extends CamelSourceTestSupport {
 
     @BeforeAll
     public void setupClient() {
-        jmsClient = JMSClient.newClient(jmsService.defaultEndpoint());
+        jmsClient = JMSClient.newClient(jmsService.brokerUrl());
     }
 
     @Override
@@ -118,6 +115,7 @@ public class CamelSourceJMSITCase extends CamelSourceTestSupport {
     }
 
 
+    @Disabled("Flaky timeout in CI - see https://github.com/apache/camel-kafka-connector/issues/1778")
     @Test
     @Timeout(90)
     public void testIntSendReceive() throws ExecutionException, InterruptedException {

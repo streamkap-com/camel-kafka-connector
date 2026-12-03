@@ -5,7 +5,7 @@
 		"groupId": "org.apache.camel.kafkaconnector",
 		"id": "camel-couchbase-sink-sink",
 		"type": "sink",
-		"version": "4.15.0-SNAPSHOT",
+		"version": "4.22.0-SNAPSHOT",
 		"description": "Send documents to Couchbase."
 	},
 	"properties": {
@@ -50,6 +50,12 @@
 			"name": "camel.kamelet.couchbase-sink.startingId",
 			"description": "The starting id",
 			"defaultValue": "1",
+			"priority": "MEDIUM",
+			"required": "false"
+		},
+		"camel.kamelet.couchbase-sink.connectionString": {
+			"name": "camel.kamelet.couchbase-sink.connectionString",
+			"description": "The full Couchbase SDK connection string (e.g. couchbase:\/\/host:port). When set, it takes precedence over hostname extraction for the KV service port.",
 			"priority": "MEDIUM",
 			"required": "false"
 		},
