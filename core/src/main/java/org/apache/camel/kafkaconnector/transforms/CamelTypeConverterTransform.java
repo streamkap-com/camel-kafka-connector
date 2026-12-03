@@ -42,7 +42,7 @@ public abstract class CamelTypeConverterTransform<R extends ConnectRecord<R>> ex
             .define(ADD_DELETE_FIELD_CONFIG, ConfigDef.Type.BOOLEAN, false, ConfigDef.Importance.MEDIUM,
                     "Whether to add __delete field to the message based on HTTP DELETE method header");
 
-    private static TypeConverter typeConverter;
+    private TypeConverter typeConverter;
     private Class<?> fieldTargetType;
     private boolean addDeleteField;
     
@@ -95,7 +95,8 @@ public abstract class CamelTypeConverterTransform<R extends ConnectRecord<R>> ex
         final Object convertedValue = typeConverter.tryConvertTo(fieldTargetType, originalValue);
 
         if (convertedValue == null) {
-            throw new DataException(String.format("CamelTypeConverter was not able to convert value `%s` to target type of `%s`", originalValue, fieldTargetType.getSimpleName()));
+            throw new DataException(String.format("CamelTypeConverter was not able to convert a value of type `%s` to target type of `%s`",
+                    originalValue == null ? "null" : originalValue.getClass().getName(), fieldTargetType.getSimpleName()));
         }
 
         // If the converted value is a Map, convert it to Struct
@@ -493,6 +494,7 @@ public abstract class CamelTypeConverterTransform<R extends ConnectRecord<R>> ex
 
     @Override
     public void close() {
+        stopCamelContext();
     }
 
     @Override

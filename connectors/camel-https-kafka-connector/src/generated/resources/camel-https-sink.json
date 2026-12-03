@@ -5,7 +5,7 @@
 		"groupId": "org.apache.camel.kafkaconnector",
 		"id": "camel-https-sink",
 		"type": "sink",
-		"version": "4.15.0-SNAPSHOT",
+		"version": "4.22.0-SNAPSHOT",
 		"description": "Send requests to external HTTP servers using Apache HTTP Client 5.x."
 	},
 	"properties": {
@@ -110,6 +110,13 @@
 		"camel.sink.endpoint.clearExpiredCookies": {
 			"name": "camel.sink.endpoint.clearExpiredCookies",
 			"description": "Whether to clear expired cookies before sending the HTTP request. This ensures the cookies store does not keep growing by adding new cookies which is newer removed when they are expired. If the component has disabled cookie management then this option is disabled too.",
+			"defaultValue": "true",
+			"priority": "MEDIUM",
+			"required": "false"
+		},
+		"camel.sink.endpoint.contentTypeCharsetEnabled": {
+			"name": "camel.sink.endpoint.contentTypeCharsetEnabled",
+			"description": "Whether the Content-Type header should automatic include charset for string based content.",
 			"defaultValue": "true",
 			"priority": "MEDIUM",
 			"required": "false"
@@ -263,6 +270,12 @@
 			"priority": "MEDIUM",
 			"required": "false"
 		},
+		"camel.sink.endpoint.nonProxyHosts": {
+			"name": "camel.sink.endpoint.nonProxyHosts",
+			"description": "Comma-separated list of hosts that should bypass the proxy. Supports wildcards, e.g., localhost,.example.com,192.168..",
+			"priority": "MEDIUM",
+			"required": "false"
+		},
 		"camel.sink.endpoint.proxyAuthDomain": {
 			"name": "camel.sink.endpoint.proxyAuthDomain",
 			"description": "Proxy authentication domain to use with NTLM",
@@ -380,6 +393,25 @@
 			"priority": "MEDIUM",
 			"required": "false"
 		},
+		"camel.sink.endpoint.hostnameVerificationPolicy": {
+			"name": "camel.sink.endpoint.hostnameVerificationPolicy",
+			"description": "Controls how hostname verification is performed during the TLS handshake. CLIENT (default) delegates entirely to the configured x509HostnameVerifier, preserving the behaviour of httpclient 5.5 and earlier a NoopHostnameVerifier will disable verification. BUILTIN uses the JDK SSLParameters hostname check only, ignoring the configured verifier. BOTH runs the JDK built-in check first and then the configured verifier; a NoopHostnameVerifier cannot bypass the built-in check under BUILTIN or BOTH. Prefer BOTH when no custom verifier semantics are needed for stronger out-of-the-box security. One of: [CLIENT] [BUILTIN] [BOTH]",
+			"defaultValue": "\"CLIENT\"",
+			"priority": "MEDIUM",
+			"required": "false",
+			"enum": [
+				"CLIENT",
+				"BUILTIN",
+				"BOTH"
+			]
+		},
+		"camel.sink.endpoint.oauth2BodyAuthentication": {
+			"name": "camel.sink.endpoint.oauth2BodyAuthentication",
+			"description": "Whether to use OAuth2 body authentication.",
+			"defaultValue": "false",
+			"priority": "MEDIUM",
+			"required": "false"
+		},
 		"camel.sink.endpoint.oauth2CachedTokensDefaultExpirySeconds": {
 			"name": "camel.sink.endpoint.oauth2CachedTokensDefaultExpirySeconds",
 			"description": "Default expiration time for cached OAuth2 tokens, in seconds. Used if token response does not contain 'expires_in' field.",
@@ -478,6 +510,13 @@
 			"priority": "MEDIUM",
 			"required": "false"
 		},
+		"camel.component.https.contentTypeCharsetEnabled": {
+			"name": "camel.component.https.contentTypeCharsetEnabled",
+			"description": "Whether the Content-Type header should automatic include charset for string based content.",
+			"defaultValue": "true",
+			"priority": "MEDIUM",
+			"required": "false"
+		},
 		"camel.component.https.cookieStore": {
 			"name": "camel.component.https.cookieStore",
 			"description": "To use a custom org.apache.hc.client5.http.cookie.CookieStore. By default the org.apache.hc.client5.http.cookie.BasicCookieStore is used which is an in-memory only cookie store. Notice if bridgeEndpoint=true then the cookie store is forced to be a noop cookie store as cookie shouldn't be stored as we are just bridging (eg acting as a proxy).",
@@ -533,7 +572,7 @@
 		},
 		"camel.component.https.automaticRetriesDisabled": {
 			"name": "camel.component.https.automaticRetriesDisabled",
-			"description": "Disables automatic request recovery and re-execution",
+			"description": "Disables automatic request recovery and re-execution. This is useful when a server responds with HTTP 429 (Too Many Requests) and includes a long Retry-After header, which would otherwise cause the client to wait (and appear to hang) before retrying.",
 			"defaultValue": "false",
 			"priority": "MEDIUM",
 			"required": "false"
@@ -643,6 +682,12 @@
 			"priority": "MEDIUM",
 			"required": "false"
 		},
+		"camel.component.https.nonProxyHosts": {
+			"name": "camel.component.https.nonProxyHosts",
+			"description": "Comma-separated list of hosts that should bypass the proxy. Supports wildcards, e.g., localhost,.example.com,192.168..",
+			"priority": "MEDIUM",
+			"required": "false"
+		},
 		"camel.component.https.proxyAuthDomain": {
 			"name": "camel.component.https.proxyAuthDomain",
 			"description": "Proxy authentication domain to use with NTLM",
@@ -711,6 +756,24 @@
 			"description": "Proxy server port",
 			"priority": "MEDIUM",
 			"required": "false"
+		},
+		"camel.component.https.deserializationFilter": {
+			"name": "camel.component.https.deserializationFilter",
+			"description": "Sets an ObjectInputFilter pattern (jdk.serialFilter syntax) applied when deserializing Java objects from requests or responses with Content-Type application\/x-java-serialized-object (only used when allowJavaSerializedObject or transferException is enabled). When not set, the JVM-wide jdk.serialFilter is used if present; otherwise a conservative default filter denying java.net. and otherwise allowing java., javax. and org.apache.camel. packages is applied.",
+			"priority": "MEDIUM",
+			"required": "false"
+		},
+		"camel.component.https.hostnameVerificationPolicy": {
+			"name": "camel.component.https.hostnameVerificationPolicy",
+			"description": "Controls how hostname verification is performed during the TLS handshake. CLIENT (default) delegates entirely to the configured x509HostnameVerifier, preserving the behaviour of httpclient 5.5 and earlier a NoopHostnameVerifier will disable verification. BUILTIN uses the JDK SSLParameters hostname check only, ignoring the configured verifier. BOTH runs the JDK built-in check first and then the configured verifier; a NoopHostnameVerifier cannot bypass the built-in check under BUILTIN or BOTH. Prefer BOTH when no custom verifier semantics are needed for stronger out-of-the-box security. One of: [CLIENT] [BUILTIN] [BOTH]",
+			"defaultValue": "\"CLIENT\"",
+			"priority": "MEDIUM",
+			"required": "false",
+			"enum": [
+				"CLIENT",
+				"BUILTIN",
+				"BOTH"
+			]
 		},
 		"camel.component.https.sslContextParameters": {
 			"name": "camel.component.https.sslContextParameters",

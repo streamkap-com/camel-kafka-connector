@@ -5,7 +5,7 @@
 		"groupId": "org.apache.camel.kafkaconnector",
 		"id": "camel-file-sink",
 		"type": "sink",
-		"version": "4.15.0-SNAPSHOT",
+		"version": "4.22.0-SNAPSHOT",
 		"description": "Read and write files."
 	},
 	"properties": {
@@ -33,6 +33,13 @@
 			"priority": "MEDIUM",
 			"required": "false"
 		},
+		"camel.sink.endpoint.jailStartingDirectory": {
+			"name": "camel.sink.endpoint.jailStartingDirectory",
+			"description": "Used for jailing (restricting) writing files to the starting directory (and sub) only. This is enabled by default to not allow Camel to write files to outside directories (to be more secured out of the box). You can turn this off to allow writing files to directories outside the starting directory, such as parent or root folders. For consumers that use a localWorkDirectory, this also restricts the downloaded files to stay within the configured localWorkDirectory.",
+			"defaultValue": "true",
+			"priority": "MEDIUM",
+			"required": "false"
+		},
 		"camel.sink.endpoint.appendChars": {
 			"name": "camel.sink.endpoint.appendChars",
 			"description": "Used to append characters (text) after writing files. This can for example be used to add new lines or other separators when writing and appending new files or existing files. To specify new-line (slash-n or slash-r) or tab (slash-t) characters then escape with an extra slash, eg slash-slash-n.",
@@ -41,7 +48,7 @@
 		},
 		"camel.sink.endpoint.checksumFileAlgorithm": {
 			"name": "camel.sink.endpoint.checksumFileAlgorithm",
-			"description": "If provided, then Camel will write a checksum file when the original file has been written. The checksum file will contain the checksum created with the provided algorithm for the original file. The checksum file will always be written in the same folder as the original file. One of: [MD2] [MD5] [SHA_1] [SHA_224] [SHA_256] [SHA_384] [SHA_512] [SHA_512_224] [SHA_512_256] [SHA3_224] [SHA3_256] [SHA3_384] [SHA3_512]",
+			"description": "If provided, then Camel will calculate a checksum from the file that has been written, and store the result in the CamelFileChecksum header. One of: [MD2] [MD5] [SHA_1] [SHA_224] [SHA_256] [SHA_384] [SHA_512] [SHA_512_224] [SHA_512_256] [SHA3_224] [SHA3_256] [SHA3_384] [SHA3_512]",
 			"priority": "MEDIUM",
 			"required": "false",
 			"enum": [
@@ -59,6 +66,13 @@
 				"SHA3_384",
 				"SHA3_512"
 			]
+		},
+		"camel.sink.endpoint.checksumWriteFile": {
+			"name": "camel.sink.endpoint.checksumWriteFile",
+			"description": "If checksumFileAlgorithm has been configured then this option controls whether to write a checksum file as well or not. The checksum file will always be written in the same folder as the original file.",
+			"defaultValue": "true",
+			"priority": "MEDIUM",
+			"required": "false"
 		},
 		"camel.sink.endpoint.fileExist": {
 			"name": "camel.sink.endpoint.fileExist",
@@ -79,13 +93,6 @@
 			"name": "camel.sink.endpoint.flatten",
 			"description": "Flatten is used to flatten the file name path to strip any leading paths, so it's just the file name. This allows you to consume recursively into sub-directories, but when you eg write the files to another directory they will be written in a single directory. Setting this to true on the producer enforces that any file name in CamelFileName header will be stripped for any leading paths.",
 			"defaultValue": "false",
-			"priority": "MEDIUM",
-			"required": "false"
-		},
-		"camel.sink.endpoint.jailStartingDirectory": {
-			"name": "camel.sink.endpoint.jailStartingDirectory",
-			"description": "Used for jailing (restricting) writing files to the starting directory (and sub) only. This is enabled by default to not allow Camel to write files to outside directories (to be more secured out of the box). You can turn this off to allow writing files to directories outside the starting directory, such as parent or root folders.",
-			"defaultValue": "true",
 			"priority": "MEDIUM",
 			"required": "false"
 		},
@@ -136,8 +143,8 @@
 		"camel.sink.endpoint.forceWrites": {
 			"name": "camel.sink.endpoint.forceWrites",
 			"description": "Whether to force syncing, writes to the file system. You can turn this off if you do not want this level of guarantee, for example, if writing to logs \/ audit logs etc.; this would yield better performance.",
-			"defaultValue": "true",
-			"priority": "MEDIUM",
+			"defaultValue": "false",
+			"priority": "LOW",
 			"required": "false"
 		},
 		"camel.sink.endpoint.keepLastModified": {

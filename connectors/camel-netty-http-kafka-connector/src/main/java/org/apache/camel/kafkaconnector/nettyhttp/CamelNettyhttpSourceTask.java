@@ -64,6 +64,8 @@ import org.slf4j.LoggerFactory;
 public class CamelNettyhttpSourceTask extends CamelSourceTask {
 
     private static final Logger LOG = LoggerFactory.getLogger(CamelNettyhttpSourceTask.class);
+    // Stored CDC replay offsets are keyed by this partition. Changing it loses the replay position.
+    static final Map<String, String> CDC_SOURCE_PARTITION = Collections.singletonMap("cdc", "true");
     private static final com.fasterxml.jackson.databind.ObjectMapper OBJECT_MAPPER = new com.fasterxml.jackson.databind.ObjectMapper();
 
     private PayloadRouter payloadRouter;
@@ -137,6 +139,13 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
                     LOG.info("Shopify HMAC verification enabled");
                 }
             }
+            if ("stripe".equalsIgnoreCase(routerType)) {
+                String signingSecret = config.getPassword(CamelNettyhttpSourceConnectorConfig.CAMEL_SOURCE_PAYLOAD_ROUTER_STRIPE_SIGNING_SECRET_CONF).value();
+                if (signingSecret != null && !signingSecret.isEmpty()) {
+                    strategy.configureHmac(signingSecret);
+                    LOG.info("Stripe signature verification enabled");
+                }
+            }
 
             payloadRouter = new PayloadRouter(strategy);
             LOG.info("Payload routing enabled with type '{}', topic prefix '{}', fanout fields: {}, flatten detail: {}",
@@ -175,7 +184,7 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
         if (cdcSubscriber != null) {
             // Restore replay positions from stored offsets
             Map<String, Object> storedOffset = context.offsetStorageReader()
-                    .offset(Collections.singletonMap("cdc", "true"));
+                    .offset(CDC_SOURCE_PARTITION);
             if (storedOffset != null) {
                 for (String channel : channels) {
                     Object replayId = storedOffset.get("replayId_" + channel);
@@ -293,7 +302,7 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
 
                         // All CDC records share one partition per channel so replayId
                         // tracks the latest position across all object types
-                        Map<String, String> sourcePartition = Collections.singletonMap("cdc", "true");
+                        Map<String, String> sourcePartition = CDC_SOURCE_PARTITION;
                         Map<String, Object> sourceOffset = new HashMap<>();
                         for (Map.Entry<String, Long> rp : cdcSubscriber.getReplayPositions().entrySet()) {
                             sourceOffset.put("replayId_" + rp.getKey(), rp.getValue());

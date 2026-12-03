@@ -19,14 +19,17 @@ package org.apache.camel.kafkaconnector;
 import java.util.HashMap;
 import java.util.Map;
 
+import org.apache.camel.ProducerTemplate;
 import org.apache.camel.component.hl7.HL7DataFormat;
 import org.apache.camel.component.syslog.SyslogDataFormat;
+import org.apache.camel.component.syslog.SyslogMessage;
 import org.apache.camel.impl.DefaultCamelContext;
 import org.apache.camel.kafkaconnector.utils.CamelKafkaConnectMain;
 import org.apache.kafka.connect.errors.ConnectException;
 import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -102,6 +105,33 @@ public class DataFormatTest {
     }
 
     @Test
+    public void testUnmarshalRouteActuallyUnmarshals() throws Exception {
+        // https://github.com/apache/camel-kafka-connector/issues/1795
+        // ckcUnMarshal previously called .marshal() instead of .unmarshal(),
+        // so the body never actually got converted to the target type.
+        Map<String, String> props = new HashMap<>();
+        props.put("camel.source.url", "direct://test");
+        props.put("topics", "mytopic");
+        props.put("camel.source.unmarshal", "syslog");
+
+        DefaultCamelContext dcc = new DefaultCamelContext();
+        CamelKafkaConnectMain cms = CamelKafkaConnectMain.builder("direct://start", "log://test")
+            .withProperties(props)
+            .withUnmarshallDataFormat("syslog")
+            .build(dcc);
+
+        SyslogDataFormat syslogDf = new SyslogDataFormat();
+        dcc.getRegistry().bind("syslog", syslogDf);
+
+        cms.start();
+        ProducerTemplate template = dcc.createProducerTemplate();
+        String rawSyslogLine = "<34>Oct 11 22:14:15 mymachine su: 'su root' failed for lonvick on /dev/pts/8";
+        Object result = template.requestBody("direct://start", rawSyslogLine);
+        assertInstanceOf(SyslogMessage.class, result);
+        cms.stop();
+    }
+
+    @Test
     public void testDataFormatLookUpInRegistry() throws Exception {
         Map<String, String> props = new HashMap<>();
         props.put("camel.source.url", "direct://test");
@@ -142,6 +172,36 @@ public class DataFormatTest {
         cms.start();
         HL7DataFormat hl7dfLoaded = (HL7DataFormat)dcc.resolveDataFormat("hl7");
         assertFalse(hl7dfLoaded.isValidate());
+        cms.stop();
+    }
+
+    @Test
+    public void testMarshalRouteActuallyMarshals() throws Exception {
+        // Symmetric guard for testUnmarshalRouteActuallyUnmarshals: nothing asserted that ckcMarshal still
+        // applies marshal, so the mistake fixed in #1795 could be reintroduced in the other template unnoticed.
+        Map<String, String> props = new HashMap<>();
+        props.put("camel.source.url", "direct://test");
+        props.put("topics", "mytopic");
+        props.put("camel.source.marshal", "syslog");
+
+        DefaultCamelContext dcc = new DefaultCamelContext();
+        CamelKafkaConnectMain cms = CamelKafkaConnectMain.builder("direct://start", "log://test")
+            .withProperties(props)
+            .withMarshallDataFormat("syslog")
+            .build(dcc);
+
+        dcc.getRegistry().bind("syslog", new SyslogDataFormat());
+
+        cms.start();
+        ProducerTemplate template = dcc.createProducerTemplate();
+        SyslogMessage message = new SyslogMessage();
+        message.setHostname("mymachine");
+        message.setLogMessage("su root failed for lonvick");
+        Object result = template.requestBody("direct://start", message);
+
+        // marshal turns the SyslogMessage into its wire form; unmarshal would have thrown instead
+        assertNotNull(result);
+        assertFalse(result instanceof SyslogMessage, "camel.*.marshal must encode, not decode: got " + result);
         cms.stop();
     }
 }

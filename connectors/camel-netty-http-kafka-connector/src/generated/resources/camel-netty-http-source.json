@@ -5,7 +5,7 @@
 		"groupId": "org.apache.camel.kafkaconnector",
 		"id": "camel-netty-http-source",
 		"type": "source",
-		"version": "4.15.0-SNAPSHOT",
+		"version": "4.22.0-SNAPSHOT",
 		"description": "Netty HTTP server and client using the Netty 4.x."
 	},
 	"properties": {
@@ -97,7 +97,7 @@
 		"camel.source.endpoint.muteException": {
 			"name": "camel.source.endpoint.muteException",
 			"description": "If enabled and an Exchange failed processing on the consumer side the response's body won't contain the exception's stack trace.",
-			"defaultValue": "false",
+			"defaultValue": "true",
 			"priority": "MEDIUM",
 			"required": "false"
 		},
@@ -425,6 +425,12 @@
 			"priority": "MEDIUM",
 			"required": "false"
 		},
+		"camel.source.endpoint.deserializationFilter": {
+			"name": "camel.source.endpoint.deserializationFilter",
+			"description": "Sets an ObjectInputFilter pattern (jdk.serialFilter syntax) applied when deserializing Java objects from HTTP responses with Content-Type application\/x-java-serialized-object. This is used when transferException is enabled and the remote side returns a serialized exception. When not set, the filter configured via the JVM system property jdk.serialFilter is used when present; otherwise a conservative default filter denying java.net. and otherwise allowing java., javax. and org.apache.camel. packages is applied.",
+			"priority": "MEDIUM",
+			"required": "false"
+		},
 		"camel.source.endpoint.enabledProtocols": {
 			"name": "camel.source.endpoint.enabledProtocols",
 			"description": "Which protocols to enable when using SSL",
@@ -437,12 +443,6 @@
 			"description": "To enable\/disable hostname verification on SSLEngine",
 			"defaultValue": "false",
 			"priority": "MEDIUM",
-			"required": "false"
-		},
-		"camel.source.endpoint.keyStoreFile": {
-			"name": "camel.source.endpoint.keyStoreFile",
-			"description": "Client side certificate keystore to be used for encryption",
-			"priority": "LOW",
 			"required": "false"
 		},
 		"camel.source.endpoint.keyStoreFormat": {
@@ -464,9 +464,15 @@
 			"priority": "MEDIUM",
 			"required": "false"
 		},
+		"camel.source.endpoint.oauthProfile": {
+			"name": "camel.source.endpoint.oauthProfile",
+			"description": "OAuth profile name for validating incoming Authorization: Bearer tokens. When set, the request is authenticated before the route is processed. This requires an OAuthTokenValidationFactory; camel-oauth provides the default implementation. Requires usingExecutorService=true and sync=true (the defaults), and is not supported with nettySharedHttpServer.",
+			"priority": "MEDIUM",
+			"required": "false"
+		},
 		"camel.source.endpoint.passphrase": {
 			"name": "camel.source.endpoint.passphrase",
-			"description": "Password setting to use in order to encrypt\/decrypt payloads sent using SSH",
+			"description": "Password to use for the keyStore and trustStore. The same password must be configured for both resources.",
 			"priority": "MEDIUM",
 			"required": "false"
 		},
@@ -512,12 +518,6 @@
 			"name": "camel.source.endpoint.sslHandler",
 			"description": "Reference to a class that could be used to return an SSL Handler",
 			"priority": "MEDIUM",
-			"required": "false"
-		},
-		"camel.source.endpoint.trustStoreFile": {
-			"name": "camel.source.endpoint.trustStoreFile",
-			"description": "Server side certificate keystore to be used for encryption",
-			"priority": "LOW",
 			"required": "false"
 		},
 		"camel.source.endpoint.trustStoreResource": {
@@ -597,7 +597,7 @@
 		"camel.component.netty-http.muteException": {
 			"name": "camel.component.netty-http.muteException",
 			"description": "If enabled and an Exchange failed processing on the consumer side the response's body won't contain the exception's stack trace.",
-			"defaultValue": "false",
+			"defaultValue": "true",
 			"priority": "MEDIUM",
 			"required": "false"
 		},
@@ -899,12 +899,6 @@
 			"priority": "MEDIUM",
 			"required": "false"
 		},
-		"camel.component.netty-http.keyStoreFile": {
-			"name": "camel.component.netty-http.keyStoreFile",
-			"description": "Client side certificate keystore to be used for encryption",
-			"priority": "LOW",
-			"required": "false"
-		},
 		"camel.component.netty-http.keyStoreFormat": {
 			"name": "camel.component.netty-http.keyStoreFormat",
 			"description": "Keystore format to be used for payload encryption. Defaults to JKS if not set",
@@ -926,7 +920,7 @@
 		},
 		"camel.component.netty-http.passphrase": {
 			"name": "camel.component.netty-http.passphrase",
-			"description": "Password setting to use in order to encrypt\/decrypt payloads sent using SSH",
+			"description": "Password to use for the keyStore and trustStore. The same password must be configured for both resources.",
 			"priority": "MEDIUM",
 			"required": "false"
 		},
@@ -966,12 +960,6 @@
 			"name": "camel.component.netty-http.sslHandler",
 			"description": "Reference to a class that could be used to return an SSL Handler",
 			"priority": "MEDIUM",
-			"required": "false"
-		},
-		"camel.component.netty-http.trustStoreFile": {
-			"name": "camel.component.netty-http.trustStoreFile",
-			"description": "Server side certificate keystore to be used for encryption",
-			"priority": "LOW",
 			"required": "false"
 		},
 		"camel.component.netty-http.trustStoreResource": {

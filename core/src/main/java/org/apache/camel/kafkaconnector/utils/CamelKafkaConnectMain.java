@@ -20,8 +20,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
+import org.apache.camel.AggregationStrategy;
 import org.apache.camel.CamelContext;
 import org.apache.camel.ConsumerTemplate;
 import org.apache.camel.ProducerTemplate;
@@ -37,6 +39,7 @@ import org.apache.camel.support.processor.idempotent.MemoryIdempotentRepository;
 import org.apache.camel.support.service.ServiceHelper;
 import org.apache.camel.util.ObjectHelper;
 import org.apache.camel.util.SensitiveUtils;
+import org.apache.camel.util.URISupport;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -46,6 +49,7 @@ public class CamelKafkaConnectMain extends SimpleMain {
     public static final String KAMELET_AGGREGATORL_TEMPLATE_PARAMETERS_PREFIX = "camel.kamelet.ckcAggregator.";
     public static final String KAMELET_IDEMPOTENT_TEMPLATE_PARAMETERS_PREFIX = "camel.kamelet.ckcIdempotent.";
     public static final String KAMELET_REMOVEHEADER_TEMPLATE_PARAMETERS_PREFIX = "camel.kamelet.ckcRemoveHeader.";
+    public static final String CAMEL_CONNECTOR_TRACKED_AGGREGATE_NAME = "ckcTrackedAggregate";
 
     private static final Logger LOG = LoggerFactory.getLogger(CamelKafkaConnectMain.class);
 
@@ -116,6 +120,9 @@ public class CamelKafkaConnectMain extends SimpleMain {
         private int idempotentRepositoryKafkaMaxCacheSize;
         private int idempotentRepositoryKafkaPollDuration;
         private String headersExcludePattern;
+        private boolean removeHeadersFirst;
+        private UnaryOperator<AggregationStrategy> aggregationStrategyDecorator;
+        private boolean dumpRoutes = true;
 
         public Builder(String from, String to) {
             this.from = from;
@@ -212,19 +219,59 @@ public class CamelKafkaConnectMain extends SimpleMain {
             return this;
         }
 
-        private String filterSensitive(Map.Entry<Object, Object> entry) {
+        /**
+         * Controls where the header-removal stage sits in the route.
+         *
+         * On the sink path record headers are mapped onto the exchange by {@code CamelSinkTask.put} *before* the
+         * exchange enters the route, so the stage must run first for {@code camel.remove.headers.pattern} to keep
+         * those headers away from the marshalling, aggregation and idempotency stages.
+         *
+         * On the source path headers arrive from the Camel consumer and are mapped onto the produced record after
+         * the route has run, so the stage stays last and the intermediate stages keep seeing them.
+         *
+         * @param removeHeadersFirst true for the sink direction, false (the default) for the source direction.
+         */
+        public Builder withRemoveHeadersFirst(boolean removeHeadersFirst) {
+            this.removeHeadersFirst = removeHeadersFirst;
+            return this;
+        }
 
-            if (SensitiveUtils.containsSensitive((String) entry.getKey())) {
-                return entry.getKey() + "=xxxxxxx";
+        /**
+         * Wraps the aggregation strategy the configuration supplies, when aggregation is in use. The sink task uses
+         * this to keep track of which records a given aggregated exchange carries, since the aggregate EIP completes
+         * an incoming exchange before its data has been delivered.
+         */
+        public Builder withAggregationStrategyDecorator(UnaryOperator<AggregationStrategy> aggregationStrategyDecorator) {
+            this.aggregationStrategyDecorator = aggregationStrategyDecorator;
+            return this;
+        }
+
+        public Builder withDumpRoutes(boolean dumpRoutes) {
+            this.dumpRoutes = dumpRoutes;
+            return this;
+        }
+
+        private String filterSensitive(Map.Entry<Object, Object> entry) {
+            final String key = (String) entry.getKey();
+
+            if (SensitiveUtils.containsSensitive(key)) {
+                return key + "=xxxxxxx";
             }
-            return entry.getKey() + "=" + entry.getValue();
+            final Object value = entry.getValue();
+            if (value instanceof String) {
+                // The key alone is not enough: TaskHelper.buildUrl folds every endpoint option into a single
+                // composed URI stored under a key that carries no sensitive token (ckcSink.toUrl /
+                // ckcSource.fromUrl), and camel.sink.url / camel.source.url may embed credentials directly.
+                // Sanitize the value as well so userinfo and sensitive query parameters never reach the log.
+                return key + "=" + URISupport.sanitizeUri((String) value);
+            }
+            return key + "=" + value;
         }
 
         public CamelKafkaConnectMain build(CamelContext camelContext) {
             CamelKafkaConnectMain camelMain = new CamelKafkaConnectMain(camelContext);
             camelMain.configure().setAutoConfigurationLogSummary(false);
-            //TODO: make it configurable
-            camelMain.configure().setDumpRoutes(Boolean.TRUE.toString());
+            camelMain.configure().setDumpRoutes(Boolean.toString(dumpRoutes));
 
             Properties camelProperties = new Properties();
             camelProperties.putAll(props);
@@ -287,6 +334,13 @@ public class CamelKafkaConnectMain extends SimpleMain {
                 camelMain.getCamelContext().getRegistry().bind("ckcIdempotentRepository", idempotentRepo);
             }
 
+            // The bean named by camel.beans.aggregate is only bound once the context starts, so the strategy is
+            // decorated inside configure() below; the template just needs to be pointed at the decorated name here.
+            if (aggregationStrategyDecorator != null) {
+                camelProperties.put(KAMELET_AGGREGATORL_TEMPLATE_PARAMETERS_PREFIX + "aggregationStrategy",
+                        CAMEL_CONNECTOR_TRACKED_AGGREGATE_NAME);
+            }
+
             //remove headers
             if (!ObjectHelper.isEmpty(headersExcludePattern)) {
                 camelProperties.put(KAMELET_REMOVEHEADER_TEMPLATE_PARAMETERS_PREFIX + "headersExcludePattern", headersExcludePattern);
@@ -311,12 +365,11 @@ public class CamelKafkaConnectMain extends SimpleMain {
                     routeTemplate("ckcUnMarshal")
                             .templateParameter("unmarshal", "dummyDataformat")
                             .from("kamelet:source")
-                            .marshal("{{unmarshal}}")
+                            .unmarshal("{{unmarshal}}")
                             .to("kamelet:sink");
 
                     //create aggregator template
                     routeTemplate("ckcAggregator")
-                            //TODO: change CamelConnectorConfig.CAMEL_CONNECTOR_AGGREGATE_NAME to ckcAggregationStrategy?
                             .templateParameter("aggregationStrategy", CamelConnectorConfig.CAMEL_CONNECTOR_AGGREGATE_NAME)
                             .templateParameter("aggregationSize", "1")
                             .templateParameter("aggregationTimeout", String.valueOf(Long.MAX_VALUE))
@@ -361,19 +414,30 @@ public class CamelKafkaConnectMain extends SimpleMain {
 
                     //creating the actual route
                     ProcessorDefinition<?> rd = from(from);
+                    if (removeHeadersFirst) {
+                        rd = rd.kamelet("ckcRemoveHeader");
+                    }
                     if (!ObjectHelper.isEmpty(marshallDataFormat)) {
                         rd = rd.kamelet("ckcMarshal");
                     }
                     if (!ObjectHelper.isEmpty(unmarshallDataFormat)) {
                         rd = rd.kamelet("ckcUnMarshal");
                     }
-                    if (getContext().getRegistry().lookupByName("aggregate") != null) {
+                    Object configuredAggregationStrategy =
+                            getContext().getRegistry().lookupByName(CamelConnectorConfig.CAMEL_CONNECTOR_AGGREGATE_NAME);
+                    if (configuredAggregationStrategy != null) {
+                        if (aggregationStrategyDecorator != null && configuredAggregationStrategy instanceof AggregationStrategy) {
+                            getContext().getRegistry().bind(CAMEL_CONNECTOR_TRACKED_AGGREGATE_NAME,
+                                    aggregationStrategyDecorator.apply((AggregationStrategy) configuredAggregationStrategy));
+                        }
                         rd = rd.kamelet("ckcAggregator");
                     }
                     if (idempotencyEnabled) {
                         rd = rd.kamelet("ckcIdempotent");
                     }
-                    rd = rd.kamelet("ckcRemoveHeader");
+                    if (!removeHeadersFirst) {
+                        rd = rd.kamelet("ckcRemoveHeader");
+                    }
                     rd.toD(to);
                 }
             });

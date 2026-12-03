@@ -16,8 +16,11 @@
  */
 package org.apache.camel.kafkaconnector.nettyhttp;
 
+import java.util.Collections;
+import java.util.Map;
 import javax.annotation.Generated;
 import org.apache.camel.kafkaconnector.CamelSourceConnector;
+import org.apache.camel.kafkaconnector.CamelSourceConnectorConfig;
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.connect.connector.Task;
 
@@ -29,7 +32,12 @@ public class CamelNettyhttpSourceConnector extends CamelSourceConnector {
         return CamelNettyhttpSourceConnectorConfig.conf();
     }
     @Override
+    protected Map<String, String> getConnectorDefaults() {
+        return Collections.singletonMap(CamelSourceConnectorConfig.CAMEL_SOURCE_COMPONENT_CONF, "netty-http");
+    }
+    @Override
     public Class<? extends Task> taskClass() {
+        // Streamkap: the webhook logic (routing, signatures, DLQ, snapshots, CDC) lives in this task.
         return CamelNettyhttpSourceTask.class;
     }
 }
