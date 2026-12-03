@@ -27,9 +27,11 @@
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 
-        <kafka.version>4.2.1</kafka.version>
-        <camel.version>4.22.0</camel.version>
-        <camel.kamelet.catalog.version>4.22.0</camel.kamelet.catalog.version>
+        <kafka.version>3.9.1</kafka.version>
+        <camel.version>4.22.3</camel.version>
+        <camel.kamelet.catalog.version>4.22.2</camel.kamelet.catalog.version>
+        <!-- SEC-116: CVE-2026-66274 -->
+        <qpid-proton-j-version>0.35.0</qpid-proton-j-version>
         <apicurio.registry.version>2.5.11.Final</apicurio.registry.version>
         <resteasy.version>4.5.6.Final</resteasy.version>
         <version.java>17</version.java>
@@ -157,6 +159,12 @@
                 <artifactId>connect-json</artifactId>
                 <version>${kafka.version}</version>
             </dependency>
+            <!-- SEC-116: pulled in by test deps; keep it on the runtime Kafka line too -->
+            <dependency>
+                <groupId>org.apache.kafka</groupId>
+                <artifactId>connect-file</artifactId>
+                <version>${kafka.version}</version>
+            </dependency>
             <dependency>
                 <groupId>org.apache.kafka</groupId>
                 <artifactId>kafka_2.13</artifactId>
@@ -231,6 +239,12 @@
                 <artifactId>qpid-jms-client</artifactId>
                 <version>${qpid-jms-client-version}</version>
                 <scope>test</scope>
+            </dependency>
+            <!-- SEC-116: CVE-2026-66274. Camel 4.22.3 still manages proton-j 0.34.1. -->
+            <dependency>
+                <groupId>org.apache.qpid</groupId>
+                <artifactId>proton-j</artifactId>
+                <version>${qpid-proton-j-version}</version>
             </dependency>
             <dependency>
                 <groupId>commons-io</groupId>
@@ -475,6 +489,25 @@
                                 <requireMavenVersion>
                                     <version>[3.1.1,)</version>
                                 </requireMavenVersion>
+                            </rules>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <!-- SEC-116: our Kafka Connect runtime is 3.9. The Camel BOM manages Kafka 4.x, so fail the
+                             build if any Kafka artifact resolves to 4.x instead of silently compiling against it. -->
+                        <id>enforce-kafka-3-runtime</id>
+                        <goals>
+                            <goal>enforce</goal>
+                        </goals>
+                        <configuration>
+                            <rules>
+                                <bannedDependencies>
+                                    <searchTransitive>true</searchTransitive>
+                                    <excludes>
+                                        <exclude>org.apache.kafka:*:[4.0.0,)</exclude>
+                                    </excludes>
+                                    <message>Kafka artifacts must stay on the 3.x line to match the Kafka Connect runtime (set kafka.version).</message>
+                                </bannedDependencies>
                             </rules>
                         </configuration>
                     </execution>
