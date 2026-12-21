@@ -90,7 +90,8 @@ spec:
         properties:
           autowiredEnabled: "false"
       - name: dsBean
-        type: "#class:net.snowflake.client.jdbc.SnowflakeBasicDataSource"
+        type: "#class:net.snowflake.client.api.datasource.SnowflakeDataSourceFactory"
+        factoryMethod: "createDataSource"
         properties:
           user: '{{username}}'
           password: '{{password}}'
