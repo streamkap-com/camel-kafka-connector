@@ -32,4 +32,9 @@ public interface CdcSubscriber {
     boolean isRunning();
 
     void stop();
+
+    /** Why the task must fail (the change stream has been down too long), or null while it may keep retrying. */
+    default String failure() {
+        return null;
+    }
 }

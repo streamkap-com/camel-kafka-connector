@@ -6,8 +6,8 @@ import java.util.Map;
 public class SnapshotSegment {
     private final String objectName;
     private final int segmentIndex;
-    private final String startKey;      // inclusive, null = beginning
-    private final String endKey;        // exclusive, null = end of table
+    private final String startKey;      // exclusive, null = beginning
+    private final String endKey;        // inclusive, null = end of table
     private final String correlationId;
     private final SnapshotType snapshotType;
     private final String additionalCondition;
@@ -71,6 +71,6 @@ public class SnapshotSegment {
     @Override
     public String toString() {
         return "SnapshotSegment{object='" + objectName + "', segment=" + segmentIndex
-                + ", keys=[" + startKey + ", " + endKey + ")}";
+                + ", keys=(" + startKey + ", " + endKey + "]}";
     }
 }

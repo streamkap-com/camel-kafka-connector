@@ -9,6 +9,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeSet;
+import java.util.stream.Collectors;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.camel.kafkaconnector.nettyhttp.snapshot.ChunkReader;
@@ -23,6 +25,7 @@ public class SalesforceChunkReader implements ChunkReader {
 
     private static final Logger LOG = LoggerFactory.getLogger(SalesforceChunkReader.class);
     private static final String API_VERSION = "v59.0";
+    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(120);
 
     private final SalesforceAuthClient authClient;
     private final HttpClient httpClient;
@@ -59,7 +62,7 @@ public class SalesforceChunkReader implements ChunkReader {
                 conditions.add("Id > '" + escapeSOQL(currentAfterKey) + "'");
             }
             if (endKey != null) {
-                conditions.add("Id < '" + escapeSOQL(endKey) + "'");
+                conditions.add("Id <= '" + escapeSOQL(endKey) + "'");
             }
             if (additionalCondition != null && !additionalCondition.trim().isEmpty()) {
                 conditions.add("(" + additionalCondition + ")");
@@ -126,6 +129,7 @@ public class SalesforceChunkReader implements ChunkReader {
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(url))
                 .header("Authorization", "Bearer " + token)
+                .timeout(REQUEST_TIMEOUT)
                 .GET()
                 .build();
 
@@ -178,6 +182,9 @@ public class SalesforceChunkReader implements ChunkReader {
             boundaries = splitIdRange(minKey, maxKey, numSegments);
             boundaries = rebalanceIfSkewed(objectName, minKey, maxKey, boundaries, numSegments, additionalCondition);
         }
+
+        // Interpolated Ids can come out of order, and segments cut at unordered boundaries read the same rows twice.
+        boundaries = new ArrayList<>(new TreeSet<>(boundaries));
 
         LOG.info("Segment boundaries for {} ({} segments, {} rows): {}",
                 objectName, boundaries.size() + 1, totalCount, boundaries);
@@ -280,6 +287,9 @@ public class SalesforceChunkReader implements ChunkReader {
             }
         }
 
+        // Interpolated Ids can be ones Salesforce refuses to compare with. Counting with them throws here, where the
+        // caller falls back to one segment, instead of failing the snapshot at the first read.
+        countPerSegment(objectName, minKey, maxKey, newBoundaries, additionalCondition);
         return newBoundaries;
     }
 
@@ -313,6 +323,7 @@ public class SalesforceChunkReader implements ChunkReader {
             HttpRequest request = HttpRequest.newBuilder()
                     .uri(URI.create(url))
                     .header("Authorization", "Bearer " + token)
+                    .timeout(REQUEST_TIMEOUT)
                     .GET()
                     .build();
 
@@ -394,6 +405,11 @@ public class SalesforceChunkReader implements ChunkReader {
     }
 
     @Override
+    public String recordsCondition(List<String> recordIds) {
+        return recordIds.stream().map(id -> "'" + escapeSOQL(id) + "'").collect(Collectors.joining(",", "Id IN (", ")"));
+    }
+
+    @Override
     public String getIdFieldName() {
         return "Id";
     }
@@ -417,6 +433,7 @@ public class SalesforceChunkReader implements ChunkReader {
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(url))
                 .header("Authorization", "Bearer " + token)
+                .timeout(REQUEST_TIMEOUT)
                 .GET()
                 .build();
 

@@ -60,6 +60,14 @@ public class SnapshotContext {
         LOG.error("Snapshot failed: {} reason: {}", segment, reason);
     }
 
+    /** Ended by a stop request: not an error. */
+    public void stop() {
+        status.set(Status.FAILED);
+        windowOpen.set(false);
+        window.clear();
+        LOG.info("Snapshot stopped: {}", segment);
+    }
+
     public void pause() {
         paused.set(true);
         status.set(Status.PAUSED);

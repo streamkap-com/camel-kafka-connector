@@ -1,5 +1,6 @@
 package org.apache.camel.kafkaconnector.nettyhttp.routing.salesforce;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -96,6 +97,19 @@ public class SalesforcePayloadStrategy implements PayloadRoutingStrategy {
         // Filter: if allowedObjects is set, only route selected objects
         if (allowedObjects != null && !allowedObjects.contains(entityName)) {
             return handleUnknownType(payload, entityName);
+        }
+
+        // Salesforce sends one event when a transaction makes the same change to several records: one event per record
+        if (header.get("recordIds") instanceof List<?> ids && ids.size() > 1) {
+            List<RoutedRecord> records = new ArrayList<>();
+            for (Object id : ids) {
+                Map<String, Object> ownHeader = new LinkedHashMap<>(header);
+                ownHeader.put("recordIds", Collections.singletonList(id));
+                Map<String, Object> ownPayload = new LinkedHashMap<>(cdcPayload);
+                ownPayload.put(CHANGE_EVENT_HEADER, ownHeader);
+                records.addAll(routeCdcEvent(payload, data, ownPayload));
+            }
+            return records;
         }
 
         String changeType = (String) header.get("changeType");

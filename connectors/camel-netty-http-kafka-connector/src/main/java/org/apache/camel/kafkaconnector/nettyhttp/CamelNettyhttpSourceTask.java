@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
@@ -70,10 +71,19 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
     private String routerTopicPrefix = "";
     private Map<String, List<String>> snapshotFanoutMap = Collections.emptyMap();
     private String snapshotIdField = "id";
+    // Salesforce change events carry this before every field name, the key's included; snapshot rows must match them.
+    private String snapshotFieldPrefix = "";
     private SourceDlqProducer dlqProducer;
     private SnapshotEngine snapshotEngine;
     private CdcSubscriber cdcSubscriber;
     private final ConcurrentHashMap<String, AtomicInteger> exchangeRefCounts = new ConcurrentHashMap<>();
+    // A received webhook event whose records do not fit in the free slots yet, retried before any new one
+    private Exchange heldExchange;
+    private String heldBody;
+    private long heldSince;
+    // Longer than this, the held event goes to the DLQ
+    long maxHoldNanos = TimeUnit.SECONDS.toNanos(30);
+    private static final long HELD_BACKOFF_MS = 50;
 
     @Override
     protected CamelSourceConnectorConfig getCamelSourceConnectorConfig(
@@ -117,6 +127,9 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
             this.snapshotFanoutMap = buildFanoutMap(fanoutFields);
             boolean flattenDetail = config.getBoolean(CamelNettyhttpSourceConnectorConfig.CAMEL_SOURCE_PAYLOAD_ROUTER_FLATTEN_DETAIL_CONF);
             String flattenDetailPrefix = config.getString(CamelNettyhttpSourceConnectorConfig.CAMEL_SOURCE_PAYLOAD_ROUTER_FLATTEN_DETAIL_PREFIX_CONF);
+            if ("salesforce".equalsIgnoreCase(routerType) && flattenDetail && flattenDetailPrefix != null) {
+                this.snapshotFieldPrefix = flattenDetailPrefix;
+            }
             boolean includeEvent = config.getBoolean(CamelNettyhttpSourceConnectorConfig.CAMEL_SOURCE_PAYLOAD_ROUTER_INCLUDE_EVENT_CONF);
 
             // Allowed objects filter (from topic.include.list.user.defined)
@@ -281,11 +294,23 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
 
         // Drain native CDC events from provider-specific subscriber
         if (cdcSubscriber != null) {
-            List<String> cdcEvents = cdcSubscriber.drainEvents(100);
-            for (String cdcJson : cdcEvents) {
+            String failure = cdcSubscriber.failure();
+            if (failure != null) {
+                // Not retriable: FAILED is what makes a stalled change stream visible and alerted
+                throw new ConnectException(failure);
+            }
+            for (int i = 0; i < 100; i++) {
+                Map<String, Object> positionBefore = cdcPosition();
+                // One at a time: a record's offset must not cover events that come after it.
+                List<String> next = cdcSubscriber.drainEvents(1);
+                if (next.isEmpty()) {
+                    break;
+                }
+                String cdcJson = next.get(0);
                 try {
                     List<RoutedRecord> routedRecords = payloadRouter.route(cdcJson);
                     for (RoutedRecord routed : routedRecords) {
+                        noteChange(routed);
                         Schema bodySchema = SchemaHelper.buildSchemaBuilderForType(routed.getPayload());
                         Object recordKey;
                         Schema recordKeySchema;
@@ -301,10 +326,9 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
                         // All CDC records share one partition per channel so replayId
                         // tracks the latest position across all object types
                         Map<String, String> sourcePartition = Collections.singletonMap("cdc", "true");
-                        Map<String, Object> sourceOffset = new HashMap<>();
-                        for (Map.Entry<String, Long> rp : cdcSubscriber.getReplayPositions().entrySet()) {
-                            sourceOffset.put("replayId_" + rp.getKey(), rp.getValue());
-                        }
+                        // An event about several records counts as delivered only with its last one.
+                        boolean last = routed == routedRecords.get(routedRecords.size() - 1);
+                        Map<String, Object> sourceOffset = last ? cdcPosition() : positionBefore;
 
                         SourceRecord cdcRecord = new SourceRecord(
                                 sourcePartition, sourceOffset,
@@ -332,23 +356,59 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
         LOG.debug("Number of records waiting an ack: {}", freeSlots.capacity() - freeSlots.size());
         final long startPollEpochMilli = Instant.now().toEpochMilli();
 
-        long remaining = remaining(startPollEpochMilli, maxPollDuration);
+        // With records in hand, only pick up requests already waiting; a full wait would cap a snapshot at 100 rows a second.
+        long remaining = records.isEmpty() ? remaining(startPollEpochMilli, maxPollDuration) : 1;
         long collectedRecords = 0L;
 
+        if (heldExchange != null && System.nanoTime() - heldSince > maxHoldNanos) {
+            // Bounded, so one event (the webhook endpoint takes unsigned requests) cannot stall the task for good
+            PayloadRoutingException timeout = new PayloadRoutingException("Waited too long for free slots");
+            if (dlqProducer != null) {
+                LOG.error("Webhook exchange {} waited {} s for free slots; sending it to the DLQ",
+                        heldExchange.getExchangeId(), TimeUnit.NANOSECONDS.toSeconds(maxHoldNanos));
+                sendToDlq(heldBody, null, null, timeout);
+            } else {
+                // Nowhere to keep it: fail the request so its sender sees an error and can send it again
+                LOG.error("Webhook exchange {} waited {} s for free slots; failing it so its sender retries",
+                        heldExchange.getExchangeId(), TimeUnit.NANOSECONDS.toSeconds(maxHoldNanos));
+                // A plain 503, not an exception: Camel would write the exception and its stack into the response
+                heldExchange.getMessage().setHeader(Exchange.HTTP_RESPONSE_CODE, 503);
+                heldExchange.getMessage().setBody("Busy, send again later");
+            }
+            acknowledgeExchange(heldExchange);
+            heldExchange = null;
+            heldBody = null;
+        }
+
         while (collectedRecords < maxBatchPollSize && freeSlots.size() >= 1 && remaining > 0) {
-            Exchange exchange = consumer.receive(remaining);
+            Exchange exchange = heldExchange;
+            String bodyString = heldBody;
+            boolean wasHeld = exchange != null;
+            heldExchange = null;
+            heldBody = null;
             if (exchange == null) {
-                break;
+                exchange = consumer.receive(remaining);
+                if (exchange == null) {
+                    break;
+                }
+
+                LOG.debug("Received Exchange {} with Message {} from Endpoint {}", exchange.getExchangeId(),
+                        exchange.getMessage().getMessageId(), exchange.getFromEndpoint());
+
+                // Extract body as string before any processing (preserved for DLQ)
+                bodyString = extractBodyString(exchange);
             }
 
-            LOG.debug("Received Exchange {} with Message {} from Endpoint {}", exchange.getExchangeId(),
-                    exchange.getMessage().getMessageId(), exchange.getFromEndpoint());
-
-            // Extract body as string before any processing (preserved for DLQ)
-            String bodyString = extractBodyString(exchange);
-
             try {
-                processExchange(exchange, bodyString, records);
+                if (!processExchange(exchange, bodyString, records)) {
+                    // Unacknowledged, so its sender waits; taken first once committed records free enough slots
+                    heldExchange = exchange;
+                    heldBody = bodyString;
+                    if (!wasHeld) {
+                        heldSince = System.nanoTime();
+                    }
+                    break;
+                }
             } catch (PayloadRoutingException e) {
                 LOG.error("Payload routing failed for exchange {}: {}", exchange.getExchangeId(), e.getMessage());
                 sendToDlq(bodyString, null, null, e);
@@ -365,13 +425,22 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
             remaining = remaining(startPollEpochMilli, maxPollDuration);
         }
 
+        if (heldExchange != null && records.isEmpty()) {
+            // Only commits can free slots; without a pause poll() would re-route the held event in a tight loop
+            try {
+                Thread.sleep(HELD_BACKOFF_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
         return records.isEmpty() ? null : records;
     }
 
     private SourceRecord snapshotRecordToSourceRecord(SnapshotRecord sr) {
         String payload;
         try {
-            payload = OBJECT_MAPPER.writeValueAsString(sr.getData());
+            payload = OBJECT_MAPPER.writeValueAsString(withFieldPrefix(sr.getData()));
         } catch (Exception e) {
             throw new ConnectException("Failed to serialize snapshot record", e);
         }
@@ -381,7 +450,7 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
         Schema keySchema = null;
         Object key = null;
         if (sr.hasKey()) {
-            Struct keyStruct = buildKeyStruct(sr.getObjectName() + "_key", sr.getKeyFields());
+            Struct keyStruct = buildKeyStruct(sr.getObjectName() + "_key", withFieldPrefix(sr.getKeyFields()));
             keySchema = keyStruct.schema();
             key = keyStruct;
         }
@@ -534,8 +603,18 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
         }
     }
 
+    boolean holdsExchange() {
+        return heldExchange != null;
+    }
+
     @Override
     public void stop() {
+        if (heldExchange != null) {
+            // Never acknowledged, so its sender sees a failed request and can send it again
+            LOG.warn("Stopping with webhook exchange {} still waiting for free slots", heldExchange.getExchangeId());
+            heldExchange = null;
+            heldBody = null;
+        }
         super.stop();
         if (cdcSubscriber != null) {
             cdcSubscriber.stop();
@@ -548,7 +627,8 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
         }
     }
 
-    private void processExchange(Exchange exchange, String bodyString, List<SourceRecord> records) {
+    /** Returns false, routing nothing, when its records do not fit in the free slots yet. */
+    private boolean processExchange(Exchange exchange, String bodyString, List<SourceRecord> records) {
         Map<String, String> sourcePartition = Collections.singletonMap("filename", exchange.getFromEndpoint().toString());
         Map<String, String> sourceOffset = Collections.singletonMap("position", exchange.getExchangeId());
 
@@ -564,14 +644,16 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
 
         if (routedRecords.isEmpty()) {
             acknowledgeExchange(exchange);
-            return;
+            return true;
         }
 
-        // Check if we have enough free slots
+        if (routedRecords.size() > freeSlots.capacity()) {
+            // Could never fit, however many records get committed: the caller sends it to the DLQ
+            throw new PayloadRoutingException("Event routes to " + routedRecords.size() + " records but at most "
+                    + freeSlots.capacity() + " can be in flight");
+        }
         if (freeSlots.size() < routedRecords.size()) {
-            LOG.debug("Insufficient free slots ({}) for routed records ({}), will retry next poll",
-                    freeSlots.size(), routedRecords.size());
-            return;
+            return false;
         }
 
         // Track reference count for fan-out
@@ -579,6 +661,7 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
         exchangeRefCounts.put(exchangeId, new AtomicInteger(routedRecords.size()));
 
         for (RoutedRecord routed : routedRecords) {
+            noteChange(routed);
             Schema bodySchema = SchemaHelper.buildSchemaBuilderForType(routed.getPayload());
 
             Object recordKey;
@@ -616,12 +699,39 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
             LOG.debug("Routed record to topic: {}, claim check: {}", routed.getTopic(), claimCheck);
             records.add(camelRecord);
         }
+        return true;
+    }
+
+    private Map<String, Object> cdcPosition() {
+        Map<String, Object> position = new HashMap<>();
+        cdcSubscriber.getReplayPositions().forEach((channel, replayId) -> position.put("replayId_" + channel, replayId));
+        return position;
+    }
+
+    private Map<String, Object> withFieldPrefix(Map<String, Object> fields) {
+        if (snapshotFieldPrefix.isEmpty()) {
+            return fields;
+        }
+        Map<String, Object> prefixed = new java.util.LinkedHashMap<>();
+        // Our own metadata (__changeType, __deleted) has no prefix in change events either.
+        fields.forEach((name, value) -> prefixed.put(name.startsWith("__") ? name : snapshotFieldPrefix + name, value));
+        return prefixed;
+    }
+
+    /** Tell a running snapshot that a record changed, so it does not emit an older copy of it afterwards. */
+    private void noteChange(RoutedRecord routed) {
+        Object recordId = routed.getKeyFields().get(snapshotFieldPrefix + snapshotIdField);
+        if (snapshotEngine != null && recordId != null) {
+            snapshotEngine.recordChanged(routed.getTopic().substring(routerTopicPrefix.length()),
+                    String.valueOf(recordId));
+        }
     }
 
     private void sendToDlq(String rawPayload, String intendedTopic, String eventType, Exception error) {
         if (dlqProducer == null) {
-            LOG.warn("DLQ not enabled. Dropping errored record. Error: {} Payload: {}",
-                    error.getMessage(), rawPayload);
+            // Size only: the payload is customer data and logs are shared
+            LOG.warn("DLQ not enabled. Dropping errored record. Error: {} Payload: {} chars",
+                    error.getMessage(), rawPayload == null ? 0 : rawPayload.length());
             return;
         }
         dlqProducer.send(rawPayload, intendedTopic, eventType,

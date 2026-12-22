@@ -75,7 +75,8 @@ public class SalesforceAuthClient {
         }
 
         if (response.statusCode() != 200) {
-            throw new RuntimeException("Salesforce OAuth2 failed: " + response.statusCode() + " " + response.body());
+            // Salesforce's reason fields only: the message reaches shared logs and the task's status trace
+            throw new RuntimeException("Salesforce OAuth2 failed: " + response.statusCode() + " " + oauthError(response.body()));
         }
 
         Map<String, Object> tokenResponse = objectMapper.readValue(response.body(), Map.class);
@@ -98,10 +99,22 @@ public class SalesforceAuthClient {
         tokenExpiresAt = 0;
     }
 
+    @SuppressWarnings("unchecked")
+    private String oauthError(String body) {
+        try {
+            Map<String, Object> error = objectMapper.readValue(body, Map.class);
+            String reason = error.get("error") + ": " + error.get("error_description");
+            return reason.length() > 200 ? reason.substring(0, 200) + "..." : reason;
+        } catch (Exception e) {
+            return "(unreadable error body, " + (body == null ? 0 : body.length()) + " chars)";
+        }
+    }
+
     private HttpResponse<String> doAuthRequest(String loginUrl, String body) throws Exception {
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(loginUrl))
                 .header("Content-Type", "application/x-www-form-urlencoded")
+                .timeout(Duration.ofSeconds(60))
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
         return httpClient.send(request, HttpResponse.BodyHandlers.ofString());

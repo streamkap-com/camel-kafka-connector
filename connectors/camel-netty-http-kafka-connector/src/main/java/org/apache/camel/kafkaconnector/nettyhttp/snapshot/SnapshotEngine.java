@@ -15,7 +15,7 @@ import org.slf4j.LoggerFactory;
  * Handles:
  * - Initial/blocking snapshot on first run
  * - Signal-driven incremental/blocking snapshots
- * - Dedup between CDC events and snapshot windows
+ * - Keeping snapshot rows from overwriting newer change events
  * - Merging snapshot records into the SourceRecord stream
  */
 public class SnapshotEngine {
@@ -113,15 +113,10 @@ public class SnapshotEngine {
     }
 
     /**
-     * Dedup a CDC event against active snapshot windows.
-     * Called from the CDC path before emitting a CDC record.
-     *
-     * @param objectName entity type (e.g. "Account", "ticket")
-     * @param recordId   the entity's primary key
-     * @return true if deduped (CDC should still be emitted, snapshot version removed)
+     * Called for every routed change event before its record is emitted.
      */
-    public boolean dedupCdcEvent(String objectName, String recordId) {
-        return coordinator.dedupCdcEvent(objectName, recordId);
+    public void recordChanged(String objectName, String recordId) {
+        coordinator.recordChanged(objectName, recordId);
     }
 
     public boolean isInitialSnapshotDone() {

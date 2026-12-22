@@ -52,6 +52,8 @@ public class CdcSubscriberFactory {
         }
 
         SalesforceAuthClient authClient = new SalesforceAuthClient(instanceUrl, clientId, clientSecret, username, password);
-        return new SalesforceCdcSubscriber(authClient, channels);
+        long maxUnhealthyMs = Long.parseLong(config.getOrDefault("camel.source.cdc.max.unhealthy.ms", "900000"));
+        String invalidReplayIdBehaviour = config.getOrDefault("camel.source.cdc.invalid.replay.id.behaviour", "all");
+        return new SalesforceCdcSubscriber(authClient, channels, maxUnhealthyMs, invalidReplayIdBehaviour);
     }
 }

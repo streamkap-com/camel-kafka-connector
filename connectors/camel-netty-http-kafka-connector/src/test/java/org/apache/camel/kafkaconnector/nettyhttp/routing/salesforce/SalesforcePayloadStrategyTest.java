@@ -123,6 +123,25 @@ public class SalesforcePayloadStrategyTest {
         assertEquals(false, result.get("__deleted"));
     }
 
+    // ===================== CDC: SEVERAL RECORDS IN ONE EVENT =====================
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void testCdcEventAboutSeveralRecordsGivesOneRecordEach() throws Exception {
+        for (String changeType : List.of("UPDATE", "DELETE", "GAP_UPDATE")) {
+            Map<String, Object> payload = buildCdcPayload("Account", changeType, null, Map.of("Status", "Closed"));
+            Map<String, Object> cdc = (Map<String, Object>) ((Map<String, Object>) payload.get("data")).get("payload");
+            ((Map<String, Object>) cdc.get("ChangeEventHeader")).put("recordIds", Arrays.asList("001A", "001B", "001C"));
+
+            List<RoutedRecord> records = strategy.route(payload);
+
+            assertEquals(List.of("001A", "001B", "001C"),
+                    records.stream().map(r -> r.getKeyFields().get("Id")).toList(), changeType);
+            assertEquals(1, records.stream().map(RoutedRecord::getOp).distinct().count());
+            assertFalse(records.get(0).getPayload().contains("001B"), "a row carries its own id, not the whole list");
+        }
+    }
+
     // ===================== CDC: GAP EVENTS =====================
 
     @Test
