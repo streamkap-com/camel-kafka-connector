@@ -38,6 +38,9 @@ public class StripeAuthClient {
      * Retries on timeout (up to 2 retries with backoff).
      */
     public HttpResponse<String> executeGet(String path) throws Exception {
+        if (apiKey.isEmpty()) {
+            throw new IllegalStateException("the source has no Stripe API key; add one and start the snapshot again");
+        }
         String url = BASE_URL + path;
         int maxRetries = 2;
         Exception lastException = null;

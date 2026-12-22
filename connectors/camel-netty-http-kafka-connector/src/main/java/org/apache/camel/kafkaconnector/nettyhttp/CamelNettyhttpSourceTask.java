@@ -410,8 +410,9 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
         return record;
     }
 
+    // Package-private for tests
     @SuppressWarnings("unchecked")
-    private void fanoutSnapshotRecord(SnapshotRecord sr, List<SourceRecord> records) {
+    void fanoutSnapshotRecord(SnapshotRecord sr, List<SourceRecord> records) {
         if (snapshotFanoutMap.isEmpty()) {
             return;
         }
@@ -427,6 +428,11 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
 
         for (String fieldName : fields) {
             Object nested = data.get(fieldName);
+            // Stripe wraps nested rows as {"object": "list", "data": [...]}
+            boolean stripeList = nested instanceof Map && "list".equals(((Map<String, Object>) nested).get("object"));
+            if (stripeList) {
+                nested = ((Map<String, Object>) nested).get("data");
+            }
             if (!(nested instanceof List)) {
                 continue;
             }
@@ -440,7 +446,7 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
                 Map<String, Object> itemData = new java.util.LinkedHashMap<>((Map<String, Object>) item);
                 itemData.put("__changeType", "SNAPSHOT");
                 itemData.put("__deleted", false);
-                if (parentId != null) {
+                if (parentId != null && !stripeList) { // Stripe webhook rows keep the item's own id
                     itemData.put(snapshotIdField, parentId);
                 }
 

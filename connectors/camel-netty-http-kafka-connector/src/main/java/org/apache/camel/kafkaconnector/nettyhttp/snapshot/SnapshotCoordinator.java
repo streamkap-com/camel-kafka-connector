@@ -204,7 +204,7 @@ public class SnapshotCoordinator {
      */
     public void recordChanged(String objectName, String recordId) {
         ObjectSnapshot object = objectSnapshots.get(objectName);
-        if (object != null && chunkReader.recordsCondition(List.of(recordId)) != null) {
+        if (object != null) {
             object.recordChanged(recordId);
         }
     }
@@ -239,16 +239,17 @@ public class SnapshotCoordinator {
 
     /**
      * Rows whose record changed after they were read: emitting them would undo the change. Reading them again here, on
-     * the thread that also emits the changes, cannot miss one; a deleted record is simply not found. They cannot just be
-     * dropped, since a Salesforce update event carries only the changed fields.
+     * the thread that also emits the changes, cannot miss one; a deleted record is simply not found. A Salesforce update
+     * event carries only the changed fields, so its rows cannot just be dropped; a Stripe or Shopify one has them all.
      */
     private List<SnapshotRecord> readAgain(ObjectSnapshot object, Map<String, SnapshotRecord> rows) {
         List<SnapshotRecord> records = new ArrayList<>();
         String objectName = rows.values().iterator().next().getObjectName();
         try {
             String condition = chunkReader.recordsCondition(List.copyOf(rows.keySet()));
-            for (Map<String, Object> data : readWithRetry(object, objectName,
-                    () -> chunkReader.readChunk(objectName, null, null, rows.size(), condition))) {
+            List<Map<String, Object>> current = condition == null ? List.of() : readWithRetry(object, objectName,
+                    () -> chunkReader.readChunk(objectName, null, null, rows.size(), condition));
+            for (Map<String, Object> data : current) {
                 SnapshotRecord old = rows.get(String.valueOf(data.get(chunkReader.getIdFieldName())));
                 records.add(snapshotRecord(objectName, data, old.getKeyFields(), old.getSourcePartition(), old.getSourceOffset()));
             }
