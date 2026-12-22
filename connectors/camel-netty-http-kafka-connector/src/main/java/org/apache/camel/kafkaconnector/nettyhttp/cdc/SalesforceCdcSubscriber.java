@@ -33,6 +33,7 @@ public class SalesforceCdcSubscriber implements CdcSubscriber {
     private static final Logger LOG = LoggerFactory.getLogger(SalesforceCdcSubscriber.class);
     private static final String API_VERSION = "59.0";
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
+    private static final String INVALID_CHANNEL_ERROR = "channel specified is not valid";
 
     private final SalesforceAuthClient authClient;
     private final List<String> channels;
@@ -43,8 +44,11 @@ public class SalesforceCdcSubscriber implements CdcSubscriber {
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean connected = new AtomicBoolean(false);
 
-    // Replay tracking: channel → last replayId
+    // Replay tracking: channel → last replayId received, where a reconnect continues from
     private final java.util.concurrent.ConcurrentHashMap<String, AtomicLong> replayIds =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    // Channel → last replayId handed to poll(). Stored as the offset: a restart must replay events still in the queue.
+    private final java.util.concurrent.ConcurrentHashMap<String, Long> drainedReplayIds =
             new java.util.concurrent.ConcurrentHashMap<>();
 
     // Event buffer: received events waiting to be consumed by poll()
@@ -67,6 +71,7 @@ public class SalesforceCdcSubscriber implements CdcSubscriber {
      */
     public void setReplayId(String channel, long replayId) {
         replayIds.put(channel, new AtomicLong(replayId));
+        drainedReplayIds.put(channel, replayId);
     }
 
     /**
@@ -97,6 +102,10 @@ public class SalesforceCdcSubscriber implements CdcSubscriber {
         while (events.size() < maxEvents) {
             Map<String, Object> event = eventQueue.poll();
             if (event == null) break;
+            Long replayId = replayIdOf(event);
+            if (replayId != null) {
+                drainedReplayIds.put((String) event.get("channel"), replayId);
+            }
             try {
                 events.add(OBJECT_MAPPER.writeValueAsString(event));
             } catch (Exception e) {
@@ -108,9 +117,7 @@ public class SalesforceCdcSubscriber implements CdcSubscriber {
 
     @Override
     public Map<String, Long> getReplayPositions() {
-        Map<String, Long> positions = new java.util.LinkedHashMap<>();
-        replayIds.forEach((channel, replayId) -> positions.put(channel, replayId.get()));
-        return positions;
+        return new java.util.LinkedHashMap<>(drainedReplayIds);
     }
 
     @Override
@@ -214,6 +221,7 @@ public class SalesforceCdcSubscriber implements CdcSubscriber {
         String token = authClient.getAccessToken();
         String cometdUrl = instanceUrl + "/cometd/" + API_VERSION;
 
+        int subscribed = 0;
         for (String channel : channels) {
             long replayId = getReplayId(channel);
 
@@ -241,17 +249,26 @@ public class SalesforceCdcSubscriber implements CdcSubscriber {
 
             HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
 
-            List<Map<String, Object>> results = OBJECT_MAPPER.readValue(response.body(), List.class);
-            if (!results.isEmpty()) {
-                Map<String, Object> subResponse = results.get(0);
-                Boolean successful = (Boolean) subResponse.get("successful");
-                if (Boolean.TRUE.equals(successful)) {
-                    LOG.info("Subscribed to CDC channel: {} (replayFrom: {})", channel, replayId);
-                } else {
-                    LOG.error("Subscribe failed for {}: {}", channel, subResponse);
-                    throw new RuntimeException("Subscribe failed for " + channel + ": " + subResponse);
-                }
+            List<Map<String, Object>> messages = OBJECT_MAPPER.readValue(response.body(), List.class);
+            // Events already queued on earlier channels can come back in the same reply, before the acknowledgement.
+            messages.forEach(this::queueIfEvent);
+            Map<String, Object> ack = messages.stream()
+                    .filter(message -> "/meta/subscribe".equals(message.get("channel")))
+                    .findFirst()
+                    .orElseThrow(() -> new RuntimeException("No subscribe acknowledgement for " + channel));
+
+            if (Boolean.TRUE.equals(ack.get("successful"))) {
+                subscribed++;
+                LOG.info("Subscribed to CDC channel: {} (replayFrom: {})", channel, replayId);
+            } else if (String.valueOf(ack.get("error")).contains(INVALID_CHANNEL_ERROR)) {
+                LOG.error("CDC channel {} does not exist in this Salesforce org, so its object gets no changes; "
+                        + "enable Change Data Capture for the object, then restart the source: {}", channel, ack);
+            } else {
+                throw new RuntimeException("Subscribe failed for " + channel + ": " + ack);
             }
+        }
+        if (subscribed == 0) {
+            throw new RuntimeException("None of the CDC channels could be subscribed: " + channels);
         }
     }
 
@@ -302,29 +319,36 @@ public class SalesforceCdcSubscriber implements CdcSubscriber {
                 continue;
             }
 
-            // This is a CDC data event
-            if (channel != null && message.containsKey("data")) {
-                Map<String, Object> data = (Map<String, Object>) message.get("data");
-
-                // Track replayId
-                if (data.containsKey("event")) {
-                    Map<String, Object> event = (Map<String, Object>) data.get("event");
-                    if (event != null && event.containsKey("replayId")) {
-                        long newReplayId = ((Number) event.get("replayId")).longValue();
-                        replayIds.computeIfAbsent(channel, k -> new AtomicLong(-1)).set(newReplayId);
-                    }
-                }
-
-                // Build the full event payload matching our expected format
-                Map<String, Object> fullEvent = new java.util.LinkedHashMap<>();
-                fullEvent.put("data", data);
-                fullEvent.put("channel", channel);
-
-                eventQueue.add(fullEvent);
-
-                LOG.debug("CDC event received on {}: {}", channel,
-                        data.containsKey("payload") ? ((Map<?, ?>) data.get("payload")).get("ChangeEventHeader") : "unknown");
-            }
+            queueIfEvent(message);
         }
+    }
+
+    /** Queue a message that carries a CDC event, and track its position; any other message is ignored. */
+    private void queueIfEvent(Map<String, Object> message) {
+        String channel = (String) message.get("channel");
+        if (channel == null || channel.startsWith("/meta/") || !message.containsKey("data")) {
+            return;
+        }
+
+        // Build the full event payload matching our expected format
+        Map<String, Object> fullEvent = new java.util.LinkedHashMap<>();
+        fullEvent.put("data", message.get("data"));
+        fullEvent.put("channel", channel);
+
+        Long replayId = replayIdOf(fullEvent);
+        if (replayId != null) {
+            replayIds.computeIfAbsent(channel, k -> new AtomicLong(-1)).set(replayId);
+        }
+
+        eventQueue.add(fullEvent);
+        LOG.debug("CDC event received on {}, replayId: {}", channel, replayId);
+    }
+
+    private static Long replayIdOf(Map<String, Object> fullEvent) {
+        if (fullEvent.get("data") instanceof Map<?, ?> data && data.get("event") instanceof Map<?, ?> event
+                && event.get("replayId") instanceof Number replayId) {
+            return replayId.longValue();
+        }
+        return null;
     }
 }

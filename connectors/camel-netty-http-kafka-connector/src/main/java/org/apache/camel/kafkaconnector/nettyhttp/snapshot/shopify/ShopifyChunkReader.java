@@ -425,7 +425,7 @@ public class ShopifyChunkReader implements ChunkReader {
             parts.add("id:>" + extractNumericId(afterKey));
         }
         if (endKey != null && !endKey.isEmpty()) {
-            parts.add("id:<" + extractNumericId(endKey));
+            parts.add("id:<=" + extractNumericId(endKey));
         }
         return parts.isEmpty() ? null : String.join(" AND ", parts);
     }

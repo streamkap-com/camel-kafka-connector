@@ -281,11 +281,17 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
 
         // Drain native CDC events from provider-specific subscriber
         if (cdcSubscriber != null) {
-            List<String> cdcEvents = cdcSubscriber.drainEvents(100);
-            for (String cdcJson : cdcEvents) {
+            for (int i = 0; i < 100; i++) {
+                // One at a time: a record's offset must not cover events that come after it.
+                List<String> next = cdcSubscriber.drainEvents(1);
+                if (next.isEmpty()) {
+                    break;
+                }
+                String cdcJson = next.get(0);
                 try {
                     List<RoutedRecord> routedRecords = payloadRouter.route(cdcJson);
                     for (RoutedRecord routed : routedRecords) {
+                        noteChange(routed);
                         Schema bodySchema = SchemaHelper.buildSchemaBuilderForType(routed.getPayload());
                         Object recordKey;
                         Schema recordKeySchema;
@@ -332,7 +338,8 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
         LOG.debug("Number of records waiting an ack: {}", freeSlots.capacity() - freeSlots.size());
         final long startPollEpochMilli = Instant.now().toEpochMilli();
 
-        long remaining = remaining(startPollEpochMilli, maxPollDuration);
+        // With records in hand, only pick up requests already waiting; a full wait would cap a snapshot at 100 rows a second.
+        long remaining = records.isEmpty() ? remaining(startPollEpochMilli, maxPollDuration) : 1;
         long collectedRecords = 0L;
 
         while (collectedRecords < maxBatchPollSize && freeSlots.size() >= 1 && remaining > 0) {
@@ -579,6 +586,7 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
         exchangeRefCounts.put(exchangeId, new AtomicInteger(routedRecords.size()));
 
         for (RoutedRecord routed : routedRecords) {
+            noteChange(routed);
             Schema bodySchema = SchemaHelper.buildSchemaBuilderForType(routed.getPayload());
 
             Object recordKey;
@@ -615,6 +623,15 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
             exchangesWaitingForAck[claimCheck] = exchange;
             LOG.debug("Routed record to topic: {}, claim check: {}", routed.getTopic(), claimCheck);
             records.add(camelRecord);
+        }
+    }
+
+    /** Tell a running snapshot that a record changed, so it does not emit an older copy of it afterwards. */
+    private void noteChange(RoutedRecord routed) {
+        Object recordId = routed.getKeyFields().get(snapshotIdField);
+        if (snapshotEngine != null && recordId != null) {
+            snapshotEngine.recordChanged(routed.getTopic().substring(routerTopicPrefix.length()),
+                    String.valueOf(recordId), "d".equals(routed.getOp()));
         }
     }
 

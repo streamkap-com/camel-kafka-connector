@@ -55,7 +55,8 @@ public class ChunkReaderFactory {
         String username = config.getOrDefault("camel.source.snapshot.salesforce.auth.username", "");
         String password = config.getOrDefault("camel.source.snapshot.salesforce.auth.password", "");
 
-        if (instanceUrl.isEmpty() || clientId.isEmpty() || username.isEmpty()) {
+        // A username is optional: the client credentials flow signs in without one.
+        if (instanceUrl.isEmpty() || clientId.isEmpty() || clientSecret.isEmpty()) {
             LOG.warn("Salesforce snapshot API credentials not configured. Snapshot will not work.");
             return null;
         }

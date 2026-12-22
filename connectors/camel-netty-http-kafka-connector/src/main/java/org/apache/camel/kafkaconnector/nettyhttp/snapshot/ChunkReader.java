@@ -14,7 +14,7 @@ public interface ChunkReader {
      *
      * @param objectName    the object/entity to read (e.g. "Account", "tickets")
      * @param afterKey      read records with Id > afterKey (null = start from beginning)
-     * @param endKey        read records with Id < endKey (null = no upper bound)
+     * @param endKey        read records with Id <= endKey (null = no upper bound)
      * @param chunkSize     max records to return
      * @param additionalCondition  optional WHERE clause filter (null = no filter)
      * @return list of records as maps, ordered by Id ascending
@@ -45,6 +45,14 @@ public interface ChunkReader {
      */
     List<String> getSegmentBoundaries(String objectName, int numSegments,
                                        String additionalCondition) throws Exception;
+
+    /**
+     * A condition for readChunk that selects these records only, or null if the source cannot: a record that changed
+     * while its object was being read is then not read again.
+     */
+    default String recordsCondition(List<String> recordIds) {
+        return null;
+    }
 
     /**
      * Get the Id field name for the object's primary key.

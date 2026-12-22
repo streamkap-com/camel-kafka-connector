@@ -102,6 +102,7 @@ public class SalesforceAuthClient {
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(loginUrl))
                 .header("Content-Type", "application/x-www-form-urlencoded")
+                .timeout(Duration.ofSeconds(60))
                 .POST(HttpRequest.BodyPublishers.ofString(body))
                 .build();
         return httpClient.send(request, HttpResponse.BodyHandlers.ofString());

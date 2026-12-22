@@ -89,7 +89,7 @@ public class StripeChunkReader implements ChunkReader {
             // Filter by endKey if provided
             for (Map<String, Object> record : data) {
                 String recordId = (String) record.get("id");
-                if (endKey != null && recordId != null && recordId.compareTo(endKey) >= 0) {
+                if (endKey != null && recordId != null && recordId.compareTo(endKey) > 0) {
                     return allResults;
                 }
                 allResults.add(record);

@@ -6,6 +6,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -14,12 +15,13 @@ import java.util.concurrent.TimeUnit;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
 
 /**
  * Manages parallel snapshot execution. Handles:
  * - Thread pool for concurrent object/segment snapshots
  * - Segment splitting for large tables
- * - Offset recovery on restart
+ * - Per-object progress and failure reporting
  * - Output record buffering (thread-safe queue)
  */
 public class SnapshotCoordinator {
@@ -33,8 +35,12 @@ public class SnapshotCoordinator {
     private final boolean parallelSegmentsEnabled;
     private final long parallelSegmentsMinRows;
     private final String connectorName;
+    private final long retryDelayMs;
 
     private ExecutorService executorService;
+
+    // Object name → its latest snapshot, ended or not
+    private final ConcurrentHashMap<String, ObjectSnapshot> objectSnapshots = new ConcurrentHashMap<>();
 
     // Active contexts: segmentId → context (thread-safe for CDC dedup lookups)
     private final ConcurrentHashMap<String, SnapshotContext> activeContexts = new ConcurrentHashMap<>();
@@ -43,12 +49,29 @@ public class SnapshotCoordinator {
 
     private static final int OUTPUT_QUEUE_CAPACITY = 10000;
 
+    // About a minute of retries in all (2s, 4s, ... 32s): well inside the 30 minutes without progress after which
+    // Streamkap fails a running snapshot.
+    private static final int MAX_READ_ATTEMPTS = 6;
+    private static final long DEFAULT_RETRY_DELAY_MS = 2000;
+
+    // Ids per re-read query, which keeps the query URL well under Salesforce's length limit.
+    private static final int READ_AGAIN_BATCH = 200;
+
+    private record QueuedRecord(ObjectSnapshot object, SnapshotRecord record, long readAt) { }
+
     // Output buffer: snapshot records ready to be consumed by poll(). Bounded to prevent OOM.
-    private final LinkedBlockingQueue<SnapshotRecord> outputQueue = new LinkedBlockingQueue<>(OUTPUT_QUEUE_CAPACITY);
+    private final LinkedBlockingQueue<QueuedRecord> outputQueue = new LinkedBlockingQueue<>(OUTPUT_QUEUE_CAPACITY);
 
     public SnapshotCoordinator(ChunkReader chunkReader, int maxThreads, int chunkSize,
                                 long chunkDelayMs, boolean parallelSegmentsEnabled,
                                 long parallelSegmentsMinRows, String connectorName) {
+        this(chunkReader, maxThreads, chunkSize, chunkDelayMs, parallelSegmentsEnabled,
+                parallelSegmentsMinRows, connectorName, DEFAULT_RETRY_DELAY_MS);
+    }
+
+    SnapshotCoordinator(ChunkReader chunkReader, int maxThreads, int chunkSize,
+                        long chunkDelayMs, boolean parallelSegmentsEnabled,
+                        long parallelSegmentsMinRows, String connectorName, long retryDelayMs) {
         this.chunkReader = chunkReader;
         this.maxThreads = maxThreads;
         this.chunkSize = chunkSize;
@@ -56,6 +79,7 @@ public class SnapshotCoordinator {
         this.parallelSegmentsEnabled = parallelSegmentsEnabled;
         this.parallelSegmentsMinRows = parallelSegmentsMinRows;
         this.connectorName = connectorName;
+        this.retryDelayMs = retryDelayMs;
     }
 
     public void start() {
@@ -73,40 +97,34 @@ public class SnapshotCoordinator {
         String corrId = correlationId != null ? correlationId : UUID.randomUUID().toString();
 
         for (String objectName : objects) {
+            ObjectSnapshot running = objectSnapshots.get(objectName);
+            if (running != null && !running.isEnded()) {
+                stopSnapshot(Collections.singletonList(objectName));
+            }
+            ObjectSnapshot object = new ObjectSnapshot(objectName);
+            objectSnapshots.put(objectName, object);
+
             List<SnapshotSegment> segments = createSegments(objectName, type, corrId,
                     effectiveChunkSize, additionalCondition);
+            object.setSegments(segments.size());
 
             for (SnapshotSegment segment : segments) {
-                SnapshotContext context = new SnapshotContext(segment);
-                registerContext(context);
-
-                executorService.submit(() -> runSegmentSnapshot(context, effectiveChunkSize));
+                submitSegment(object, segment, effectiveChunkSize);
             }
         }
     }
 
-    /**
-     * Resume in-progress snapshots from stored offsets (called on restart).
-     */
-    public void resumeSnapshots(Map<SnapshotSegment, Map<String, Object>> storedOffsets) {
-        for (Map.Entry<SnapshotSegment, Map<String, Object>> entry : storedOffsets.entrySet()) {
-            SnapshotSegment segment = entry.getKey();
-            Map<String, Object> offset = entry.getValue();
-
-            String status = (String) offset.get("status");
-            if (SnapshotContext.Status.COMPLETED.name().equals(status)) {
-                continue;
+    private void submitSegment(ObjectSnapshot object, SnapshotSegment segment, int segmentChunkSize) {
+        SnapshotContext context = new SnapshotContext(segment);
+        registerContext(context);
+        // The connector name in the log line comes from the MDC, which pool threads do not reliably inherit.
+        Map<String, String> mdc = MDC.getCopyOfContextMap();
+        executorService.submit(() -> {
+            if (mdc != null) {
+                MDC.setContextMap(mdc);
             }
-
-            SnapshotContext context = new SnapshotContext(segment);
-            context.restoreFromOffset(offset);
-            registerContext(context);
-
-            int storedChunkSize = chunkSize; // Could be stored in offset if needed
-            executorService.submit(() -> runSegmentSnapshot(context, storedChunkSize));
-
-            LOG.info("Resumed snapshot for {} from key: {}", segment, context.getLastKey());
-        }
+            runSegmentSnapshot(object, context, segmentChunkSize);
+        });
     }
 
     /**
@@ -116,6 +134,7 @@ public class SnapshotCoordinator {
         if (objects == null || objects.isEmpty()) {
             // Stop all
             LOG.info("Stopping ALL active snapshots");
+            objectSnapshots.values().forEach(ObjectSnapshot::stop);
             for (SnapshotContext ctx : activeContexts.values()) {
                 ctx.fail("Stopped by signal");
             }
@@ -125,10 +144,14 @@ public class SnapshotCoordinator {
         }
 
         for (String objectName : objects) {
+            ObjectSnapshot object = objectSnapshots.get(objectName);
+            if (object != null) {
+                object.stop();
+            }
             List<SnapshotContext> contexts = contextsByObject.get(objectName);
             if (contexts != null) {
                 LOG.info("Stopping snapshot for object: {}", objectName);
-                for (SnapshotContext ctx : contexts) {
+                for (SnapshotContext ctx : List.copyOf(contexts)) {
                     ctx.fail("Stopped by signal");
                     activeContexts.remove(ctx.getSegment().getSegmentId());
                 }
@@ -180,22 +203,30 @@ public class SnapshotCoordinator {
     }
 
     /**
-     * Try to dedup a CDC event against any open snapshot window for the given object.
-     * Called from the CDC path in poll().
-     *
-     * @return true if the record was deduped (removed from a snapshot window)
+     * The change stream is about to deliver a change to this record. Called from poll(), so rows drained later cannot
+     * overwrite it with an older copy.
      */
-    public boolean dedupCdcEvent(String objectName, String recordId) {
-        List<SnapshotContext> contexts = contextsByObject.get(objectName);
-        if (contexts == null) {
-            return false;
+    public void recordChanged(String objectName, String recordId, boolean isDelete) {
+        ObjectSnapshot object = objectSnapshots.get(objectName);
+        if (object != null && chunkReader.recordsCondition(List.of(recordId)) != null) {
+            object.recordChanged(recordId, isDelete);
         }
-        for (SnapshotContext ctx : contexts) {
-            if (ctx.dedup(recordId)) {
-                return true;
-            }
+    }
+
+    private void readChangedRecordsAgain(ObjectSnapshot object, String objectName) {
+        List<String> ids = object.claimReadAgain();
+        if (ids.isEmpty()) {
+            return;
         }
-        return false;
+        int batches = (ids.size() + READ_AGAIN_BATCH - 1) / READ_AGAIN_BATCH;
+        object.setSegments(batches);
+        LOG.info("Reading {} records of {} again: they changed during the snapshot", ids.size(), objectName);
+        for (int i = 0; i < batches; i++) {
+            List<String> batch = ids.subList(i * READ_AGAIN_BATCH, Math.min(ids.size(), (i + 1) * READ_AGAIN_BATCH));
+            // Indexes after the object's own segments, so no two running segments share an id.
+            submitSegment(object, new SnapshotSegment(objectName, maxThreads + i, null, null, "read-again",
+                    SnapshotType.INCREMENTAL, chunkReader.recordsCondition(batch)), chunkSize);
+        }
     }
 
     /**
@@ -205,17 +236,21 @@ public class SnapshotCoordinator {
     public List<SnapshotRecord> drainRecords(int maxRecords) {
         List<SnapshotRecord> records = new ArrayList<>();
         while (records.size() < maxRecords) {
-            SnapshotRecord record = outputQueue.poll();
-            if (record == null) {
+            QueuedRecord queued = outputQueue.poll();
+            if (queued == null) {
                 break;
             }
-            records.add(record);
+            String recordId = String.valueOf(queued.record().getKeyFields().get(chunkReader.getIdFieldName()));
+            if (queued.object().takeRow(recordId, queued.readAt())) {
+                records.add(queued.record());
+            }
+            readChangedRecordsAgain(queued.object(), queued.record().getObjectName());
         }
         return records;
     }
 
     public boolean hasActiveSnapshots() {
-        return activeContexts.values().stream().anyMatch(c -> c.isRunning() || c.isPaused());
+        return objectSnapshots.values().stream().anyMatch(o -> !o.isEnded());
     }
 
     public boolean hasRecords() {
@@ -223,14 +258,14 @@ public class SnapshotCoordinator {
     }
 
     public void shutdown() {
+        // A snapshot is not resumed after a restart, so say it is incomplete instead of leaving it "running".
+        objectSnapshots.values().forEach(object -> object.fail(
+                "the connector stopped or restarted before the snapshot finished; start the snapshot again"));
         if (executorService != null) {
-            executorService.shutdown();
+            executorService.shutdownNow();
             try {
-                if (!executorService.awaitTermination(30, TimeUnit.SECONDS)) {
-                    executorService.shutdownNow();
-                }
+                executorService.awaitTermination(5, TimeUnit.SECONDS);
             } catch (InterruptedException e) {
-                executorService.shutdownNow();
                 Thread.currentThread().interrupt();
             }
         }
@@ -292,24 +327,51 @@ public class SnapshotCoordinator {
                 .add(context);
     }
 
-    private void runSegmentSnapshot(SnapshotContext context, int chunkSize) {
+    /**
+     * Retry a source read: an expired token, a rate limit, a 5xx or a dropped connection must not end the snapshot.
+     */
+    private <T> T readWithRetry(ObjectSnapshot object, String segmentId, Callable<T> read) throws Exception {
+        for (int attempt = 1; ; attempt++) {
+            try {
+                return read.call();
+            } catch (InterruptedException e) {
+                throw e;
+            } catch (Exception e) {
+                if (attempt >= MAX_READ_ATTEMPTS || object.isEnded()) {
+                    throw e;
+                }
+                long delayMs = retryDelayMs << (attempt - 1);
+                LOG.warn("Read {} of {} for {} did not succeed, retrying in {} ms: {}",
+                        attempt, MAX_READ_ATTEMPTS, segmentId, delayMs, e.toString());
+                Thread.sleep(delayMs);
+            }
+        }
+    }
+
+    private void runSegmentSnapshot(ObjectSnapshot object, SnapshotContext context, int chunkSize) {
         SnapshotSegment segment = context.getSegment();
         String segmentId = segment.getSegmentId();
         long totalRecordsEmitted = 0;
 
         try {
+            if (object.isEnded()) {
+                return; // stopped, or another segment failed, while this one waited for a thread
+            }
+            object.start();
             context.start();
 
             // Determine max key if not already set (first run)
             if (context.getMaxKey() == null) {
-                String maxKey = chunkReader.getMaxKey(segment.getObjectName(), segment.getAdditionalCondition());
+                String maxKey = readWithRetry(object, segmentId,
+                        () -> chunkReader.getMaxKey(segment.getObjectName(), segment.getAdditionalCondition()));
                 context.setMaxKey(maxKey);
             }
 
-            while (context.isRunning()) {
+            while (!object.isEnded()) {
                 // Check for pause
-                while (context.isPaused()) {
+                if (context.isPaused()) {
                     Thread.sleep(1000);
+                    continue;
                 }
 
                 String afterKey = context.getEffectiveStartKey();
@@ -319,13 +381,20 @@ public class SnapshotCoordinator {
                 context.openWindow();
 
                 // Read chunk
-                List<Map<String, Object>> chunk = chunkReader.readChunk(
+                long readAt = System.nanoTime();
+                List<Map<String, Object>> chunk = readWithRetry(object, segmentId, () -> chunkReader.readChunk(
                         segment.getObjectName(), afterKey, endKey, chunkSize,
-                        segment.getAdditionalCondition());
+                        segment.getAdditionalCondition()));
+
+                if (object.isEnded()) {
+                    break;
+                }
 
                 if (chunk.isEmpty()) {
                     context.closeWindow();
                     context.complete();
+                    object.segmentCompleted();
+                    readChangedRecordsAgain(object, segment.getObjectName());
                     break;
                 }
 
@@ -359,10 +428,12 @@ public class SnapshotCoordinator {
                     SnapshotRecord snapshotRecord = new SnapshotRecord(
                             segment.getObjectName(), recordData, keyFields,
                             sourcePartition, sourceOffset);
-                    outputQueue.put(snapshotRecord);
+                    object.rowQueued();
+                    outputQueue.put(new QueuedRecord(object, snapshotRecord, readAt));
                 }
 
                 totalRecordsEmitted += remaining.size();
+                object.chunkExported(remaining.size());
 
                 // Advance position
                 context.advanceChunk(lastKeyInChunk);
@@ -379,12 +450,14 @@ public class SnapshotCoordinator {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             context.fail("Interrupted");
-        } catch (Exception e) {
+            object.fail("interrupted");
+        } catch (Throwable e) { // an Error too: the object must always reach an end line
             LOG.error("Snapshot failed for {}: {}", segmentId, e.getMessage(), e);
             context.fail(e.getMessage());
+            object.fail(e.getMessage() != null ? e.getMessage() : e.toString());
         } finally {
             // Cleanup
-            activeContexts.remove(segmentId);
+            activeContexts.remove(segmentId, context);
             List<SnapshotContext> objectContexts = contextsByObject.get(segment.getObjectName());
             if (objectContexts != null) {
                 objectContexts.remove(context);
