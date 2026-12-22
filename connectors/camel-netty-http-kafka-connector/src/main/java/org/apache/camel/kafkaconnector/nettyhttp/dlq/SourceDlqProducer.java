@@ -56,9 +56,9 @@ public class SourceDlqProducer {
                 }
             });
         } catch (Exception e) {
-            // Last resort — if DLQ producer itself fails, log the full payload
-            LOG.error("DLQ producer failed. Original error: [{}] {}. Raw payload: {}",
-                    errorClass, errorMessage, rawPayload, e);
+            // Size only: the payload is customer data and logs are shared
+            LOG.error("DLQ producer failed. Original error: [{}] {}. Raw payload: {} chars",
+                    errorClass, errorMessage, rawPayload == null ? 0 : rawPayload.length(), e);
         }
     }
 

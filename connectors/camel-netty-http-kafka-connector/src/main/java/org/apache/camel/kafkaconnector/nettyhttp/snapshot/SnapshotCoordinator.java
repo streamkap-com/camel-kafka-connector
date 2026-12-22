@@ -133,7 +133,7 @@ public class SnapshotCoordinator {
             LOG.info("Stopping ALL active snapshots");
             objectSnapshots.values().forEach(ObjectSnapshot::stop);
             for (SnapshotContext ctx : activeContexts.values()) {
-                ctx.fail("Stopped by signal");
+                ctx.stop();
             }
             activeContexts.clear();
             contextsByObject.clear();
@@ -149,7 +149,7 @@ public class SnapshotCoordinator {
             if (contexts != null) {
                 LOG.info("Stopping snapshot for object: {}", objectName);
                 for (SnapshotContext ctx : List.copyOf(contexts)) {
-                    ctx.fail("Stopped by signal");
+                    ctx.stop();
                     activeContexts.remove(ctx.getSegment().getSegmentId());
                 }
                 contextsByObject.remove(objectName);

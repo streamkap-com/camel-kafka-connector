@@ -177,6 +177,14 @@ public class CamelNettyhttpSourceConnectorConfig
     public static final String CAMEL_SOURCE_CDC_CHANNELS_DEFAULT = "";
     public static final String CAMEL_SOURCE_CDC_CHANNELS_DOC = "Comma-separated CDC channels to subscribe to. Provider-specific format. Salesforce: '/data/ChangeEvents' (all objects) or '/data/AccountChangeEvent,/data/ContactChangeEvent'.";
 
+    public static final String CAMEL_SOURCE_CDC_MAX_UNHEALTHY_MS_CONF = "camel.source.cdc.max.unhealthy.ms";
+    public static final Long CAMEL_SOURCE_CDC_MAX_UNHEALTHY_MS_DEFAULT = 900_000L;
+    public static final String CAMEL_SOURCE_CDC_MAX_UNHEALTHY_MS_DOC = "Fail the task once no CDC channel has been connected for this long (ms, at least 180000), so a stalled change stream shows as FAILED instead of RUNNING. A single refused channel does not fail the task: it is logged and retried every 5 minutes.";
+
+    public static final String CAMEL_SOURCE_CDC_INVALID_REPLAY_ID_BEHAVIOUR_CONF = "camel.source.cdc.invalid.replay.id.behaviour";
+    public static final String CAMEL_SOURCE_CDC_INVALID_REPLAY_ID_BEHAVIOUR_DEFAULT = "all";
+    public static final String CAMEL_SOURCE_CDC_INVALID_REPLAY_ID_BEHAVIOUR_DOC = "When the source no longer keeps a channel's stored replay id: 'all' resubscribes from the oldest event it keeps (may duplicate), 'latest' from new events only (misses changes made while the channel could not be read), 'fail' fails the task.";
+
     public static final String CAMEL_SOURCE_NETTYHTTP_PATH_PROTOCOL_CONF = "camel.source.path.protocol";
     public static final String CAMEL_SOURCE_NETTYHTTP_PATH_PROTOCOL_DOC = "The protocol to use which is either http, https or proxy (consumer only). One of: [http] [https] [proxy]";
     public static final String CAMEL_SOURCE_NETTYHTTP_PATH_PROTOCOL_DEFAULT = null;
@@ -654,6 +662,9 @@ public class CamelNettyhttpSourceConnectorConfig
         // Native CDC config
         conf.define(CAMEL_SOURCE_CDC_ENABLED_CONF, ConfigDef.Type.BOOLEAN, CAMEL_SOURCE_CDC_ENABLED_DEFAULT, ConfigDef.Importance.MEDIUM, CAMEL_SOURCE_CDC_ENABLED_DOC);
         conf.define(CAMEL_SOURCE_CDC_CHANNELS_CONF, ConfigDef.Type.STRING, CAMEL_SOURCE_CDC_CHANNELS_DEFAULT, ConfigDef.Importance.MEDIUM, CAMEL_SOURCE_CDC_CHANNELS_DOC);
+        // At least ~two long-polls (Salesforce holds /meta/connect up to 110 s), or a healthy task would fail
+        conf.define(CAMEL_SOURCE_CDC_MAX_UNHEALTHY_MS_CONF, ConfigDef.Type.LONG, CAMEL_SOURCE_CDC_MAX_UNHEALTHY_MS_DEFAULT, ConfigDef.Range.atLeast(180_000L), ConfigDef.Importance.MEDIUM, CAMEL_SOURCE_CDC_MAX_UNHEALTHY_MS_DOC);
+        conf.define(CAMEL_SOURCE_CDC_INVALID_REPLAY_ID_BEHAVIOUR_CONF, ConfigDef.Type.STRING, CAMEL_SOURCE_CDC_INVALID_REPLAY_ID_BEHAVIOUR_DEFAULT, ConfigDef.ValidString.in("all", "latest", "fail"), ConfigDef.Importance.MEDIUM, CAMEL_SOURCE_CDC_INVALID_REPLAY_ID_BEHAVIOUR_DOC);
         // Netty-HTTP specific config
         conf.define(CAMEL_SOURCE_NETTYHTTP_PATH_PROTOCOL_CONF, ConfigDef.Type.STRING, CAMEL_SOURCE_NETTYHTTP_PATH_PROTOCOL_DEFAULT, ConfigDef.Importance.HIGH, CAMEL_SOURCE_NETTYHTTP_PATH_PROTOCOL_DOC);
         conf.define(CAMEL_SOURCE_NETTYHTTP_PATH_HOST_CONF, ConfigDef.Type.STRING, CAMEL_SOURCE_NETTYHTTP_PATH_HOST_DEFAULT, ConfigDef.Importance.HIGH, CAMEL_SOURCE_NETTYHTTP_PATH_HOST_DOC);

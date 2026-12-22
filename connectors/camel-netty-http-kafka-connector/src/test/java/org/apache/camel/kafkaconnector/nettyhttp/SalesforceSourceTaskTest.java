@@ -3,13 +3,18 @@ package org.apache.camel.kafkaconnector.nettyhttp;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.URI;
 import java.net.URLDecoder;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -23,6 +28,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.kafka.connect.data.Struct;
+import org.apache.kafka.connect.errors.ConnectException;
+import org.apache.kafka.connect.errors.RetriableException;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.apache.kafka.connect.source.SourceTaskContext;
 import org.apache.kafka.connect.storage.OffsetStorageReader;
@@ -46,6 +53,9 @@ public class SalesforceSourceTaskTest {
     private final CountDownLatch allRowsRead = new CountDownLatch(1);
     private List<String> events = List.of();
     private String url;
+    private int port;
+    private volatile boolean refuseSubscribe;
+    private Map<String, Object> storedOffset;
 
     @BeforeEach
     void setUp() throws Exception {
@@ -96,6 +106,90 @@ public class SalesforceSourceTaskTest {
     }
 
     @Test
+    void aSubscriberFailureFailsTheTask() throws Exception {
+        refuseSubscribe = true;
+        storedOffset = Map.of("replayId_/data/AccountChangeEvent", 30089745L);
+        task.start(props(Map.of("camel.source.cdc.enabled", "true",
+                "camel.source.cdc.channels", "/data/AccountChangeEvent",
+                "camel.source.cdc.invalid.replay.id.behaviour", "fail")));
+
+        long deadline = System.nanoTime() + 5_000_000_000L;
+        ConnectException failed = null;
+        while (failed == null) {
+            assertTrue(System.nanoTime() < deadline, "task never failed");
+            try {
+                task.poll();
+            } catch (ConnectException e) {
+                failed = e;
+            }
+        }
+
+        assertTrue(!(failed instanceof RetriableException), "retriable would keep the task RUNNING");
+        assertTrue(failed.getMessage().contains("no longer keeps replayId 30089745"), failed.getMessage());
+    }
+
+    @Test
+    void aWindowShorterThanALongPollIsRejected() {
+        org.apache.kafka.common.config.ConfigException rejected = org.junit.jupiter.api.Assertions.assertThrows(
+                org.apache.kafka.common.config.ConfigException.class,
+                () -> new CamelNettyhttpSourceConnectorConfig(props(Map.of("camel.source.cdc.max.unhealthy.ms", "300"))));
+        assertTrue(rejected.getMessage().contains("camel.source.cdc.max.unhealthy.ms"), rejected.getMessage());
+    }
+
+    @Test
+    void aWebhookEventWaitsForFreeSlotsInsteadOfGoingToTheDeadLetterQueue() throws Exception {
+        task.start(props(Map.of("camel.source.maxNotCommittedRecords", "4")));
+        CompletableFuture<HttpResponse<String>> first = post(event(1, "00001\",\"00002\",\"00003"));
+        List<SourceRecord> inFlight = poll(3);
+
+        CompletableFuture<HttpResponse<String>> second = post(event(2, "00004\",\"00005"));
+        pollUntilHeld();
+        assertTrue(!second.isDone(), "held unacknowledged, so its sender waits");
+
+        inFlight.forEach(r -> task.commitRecord(r, null));
+        assertEquals(200, first.get(5, TimeUnit.SECONDS).statusCode());
+        List<SourceRecord> released = poll(2);
+        assertEquals(List.of("00004", "00005"), released.stream().map(r -> ((Struct) r.key()).get("Id")).toList());
+        released.forEach(r -> task.commitRecord(r, null));
+        assertEquals(200, second.get(5, TimeUnit.SECONDS).statusCode());
+    }
+
+    @Test
+    void aWebhookEventHeldTooLongWithoutADeadLetterQueueFailsSoItsSenderRetries() throws Exception {
+        task.start(props(Map.of("camel.source.maxNotCommittedRecords", "4")));
+        task.maxHoldNanos = TimeUnit.MILLISECONDS.toNanos(300);
+        post(event(1, "00001\",\"00002\",\"00003"));
+        poll(3);
+
+        CompletableFuture<HttpResponse<String>> held = post(event(2, "00004\",\"00005"));
+        pollUntilHeld();
+        long deadline = System.nanoTime() + 5_000_000_000L;
+        while (task.holdsExchange()) {
+            assertTrue(System.nanoTime() < deadline, "still held");
+            assertNoRecords(task.poll());
+        }
+
+        HttpResponse<String> failed = held.get(5, TimeUnit.SECONDS);
+        assertEquals(503, failed.statusCode(), "refused, not acknowledged: nothing kept it");
+        assertTrue(!failed.body().contains("at org."), "no stack trace for an unauthenticated sender: " + failed.body());
+    }
+
+    @Test
+    void aWebhookEventThatCanNeverFitGoesToTheDeadLetterQueueAtOnce() throws Exception {
+        task.start(props(Map.of("camel.source.maxNotCommittedRecords", "4")));
+
+        CompletableFuture<HttpResponse<String>> tooBig = post(event(1, "00001\",\"00002\",\"00003\",\"00004\",\"00005"));
+
+        long deadline = System.nanoTime() + 5_000_000_000L;
+        while (!tooBig.isDone()) {
+            assertTrue(System.nanoTime() < deadline, "not acknowledged");
+            assertNoRecords(task.poll());
+        }
+        assertEquals(200, tooBig.get().statusCode());
+        assertTrue(!task.holdsExchange());
+    }
+
+    @Test
     void aSnapshotReadsEveryRowSignedInWithoutAUsername() throws Exception {
         task.start(props(Map.of("camel.source.snapshot.mode", "initial", "camel.source.snapshot.objects", "Account",
                 "camel.source.snapshot.chunk.delay.ms", "0")));
@@ -142,7 +236,8 @@ public class SalesforceSourceTaskTest {
     private Map<String, String> props(Map<String, String> extra) throws IOException {
         Map<String, String> props = new HashMap<>(extra);
         try (ServerSocket socket = new ServerSocket(0)) {
-            props.put("camel.source.path.port", String.valueOf(socket.getLocalPort()));
+            port = socket.getLocalPort();
+            props.put("camel.source.path.port", String.valueOf(port));
         }
         props.put("name", "source_1");
         props.put("topics", "source_1");
@@ -187,9 +282,33 @@ public class SalesforceSourceTaskTest {
                 Thread.currentThread().interrupt();
             }
         }
+        if (refuseSubscribe && "/meta/subscribe".equals(channel)) {
+            reply(exchange, "[{\"channel\":\"/meta/subscribe\",\"successful\":false,"
+                    + "\"error\":\"400::The replayId {30089745} you provided was invalid.\"}]");
+            return;
+        }
         String queued = "/meta/subscribe".equals(channel)
                 ? events.stream().map(e -> "," + e).collect(Collectors.joining()) : "";
         reply(exchange, "[{\"channel\":\"" + channel + "\",\"successful\":true,\"clientId\":\"c\"}" + queued + "]");
+    }
+
+    /** Polls, routing nothing, until the task holds a received event it cannot fit yet. */
+    private void pollUntilHeld() {
+        long deadline = System.nanoTime() + 5_000_000_000L;
+        while (!task.holdsExchange()) {
+            assertTrue(System.nanoTime() < deadline, "event never held");
+            assertNoRecords(task.poll());
+        }
+    }
+
+    private static void assertNoRecords(List<SourceRecord> polled) {
+        assertTrue(polled == null || polled.isEmpty(), "nothing fits: nothing routed");
+    }
+
+    private CompletableFuture<HttpResponse<String>> post(String body) {
+        return HttpClient.newHttpClient().sendAsync(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/"))
+                .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body)).build(),
+                HttpResponse.BodyHandlers.ofString());
     }
 
     private static String event(int replayId, String recordId) {
@@ -205,8 +324,8 @@ public class SalesforceSourceTaskTest {
         exchange.close();
     }
 
-    /** No stored offsets. */
-    private static final class Context implements SourceTaskContext {
+    /** Stored offsets: none, unless a test sets storedOffset. */
+    private final class Context implements SourceTaskContext {
         @Override
         public Map<String, String> configs() {
             return Map.of();
@@ -217,7 +336,7 @@ public class SalesforceSourceTaskTest {
             return new OffsetStorageReader() {
                 @Override
                 public <T> Map<String, Object> offset(Map<String, T> partition) {
-                    return null;
+                    return storedOffset;
                 }
 
                 @Override
