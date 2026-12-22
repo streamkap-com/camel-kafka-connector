@@ -82,6 +82,20 @@ public class SalesforceSourceTaskTest {
     }
 
     @Test
+    void anEventAboutSeveralRecordsChangesEachAndCountsAsDeliveredWithTheLast() throws Exception {
+        events = List.of(event(1, "00001"), event(2, "00002\",\"00003\",\"00004"));
+        task.start(props(Map.of("camel.source.cdc.enabled", "true",
+                "camel.source.cdc.channels", "/data/AccountChangeEvent")));
+
+        List<SourceRecord> records = poll(4);
+
+        assertEquals(List.of("00001", "00002", "00003", "00004"),
+                records.stream().map(r -> ((Struct) r.key()).get("Id")).toList());
+        assertEquals(List.of(1L, 1L, 1L, 2L), records.stream()
+                .map(r -> r.sourceOffset().get("replayId_/data/AccountChangeEvent")).toList());
+    }
+
+    @Test
     void aSnapshotReadsEveryRowSignedInWithoutAUsername() throws Exception {
         task.start(props(Map.of("camel.source.snapshot.mode", "initial", "camel.source.snapshot.objects", "Account",
                 "camel.source.snapshot.chunk.delay.ms", "0")));

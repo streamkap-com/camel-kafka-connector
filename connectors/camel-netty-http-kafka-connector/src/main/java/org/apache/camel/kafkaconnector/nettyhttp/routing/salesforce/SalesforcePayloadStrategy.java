@@ -1,5 +1,6 @@
 package org.apache.camel.kafkaconnector.nettyhttp.routing.salesforce;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -108,8 +109,6 @@ public class SalesforcePayloadStrategy implements PayloadRoutingStrategy {
             return routeGapEvent(payload, data, cdcPayload, header, entityName, changeType);
         }
 
-        // Extract record ID
-        Object recordId = extractCdcRecordId(cdcPayload, header);
         String eventType = entityName + "." + changeType;
 
         // Build output payload
@@ -117,9 +116,12 @@ public class SalesforcePayloadStrategy implements PayloadRoutingStrategy {
 
         String topicSuffix = entityName;
         String idField = flattenDetail ? flattenDetailPrefix + "Id" : "Id";
-        Map<String, Object> key = recordId != null ? keyOf(idField, recordId) : Collections.emptyMap();
-
-        return Collections.singletonList(createRecord(topicSuffix, outputPayload, eventType, key, changeTypeToOp(changeType)));
+        List<RoutedRecord> records = new ArrayList<>();
+        for (Object recordId : cdcRecordIds(cdcPayload, header)) {
+            Map<String, Object> key = recordId != null ? keyOf(idField, recordId) : Collections.emptyMap();
+            records.add(createRecord(topicSuffix, outputPayload, eventType, key, changeTypeToOp(changeType)));
+        }
+        return records;
     }
 
     private List<RoutedRecord> routeGapEvent(Map<String, Object> payload,
@@ -127,7 +129,14 @@ public class SalesforcePayloadStrategy implements PayloadRoutingStrategy {
                                               Map<String, Object> cdcPayload,
                                               Map<String, Object> header,
                                               String entityName, String changeType) {
-        Object recordId = extractCdcRecordId(cdcPayload, header);
+        List<RoutedRecord> records = new ArrayList<>();
+        for (Object recordId : cdcRecordIds(cdcPayload, header)) {
+            records.add(gapRecord(recordId, header, entityName, changeType));
+        }
+        return records;
+    }
+
+    private RoutedRecord gapRecord(Object recordId, Map<String, Object> header, String entityName, String changeType) {
         String eventType = entityName + "." + changeType;
 
         Map<String, Object> outputPayload = new LinkedHashMap<>();
@@ -143,25 +152,22 @@ public class SalesforcePayloadStrategy implements PayloadRoutingStrategy {
 
         Map<String, Object> key = recordId != null ? keyOf("Id", recordId) : Collections.emptyMap();
 
-        return Collections.singletonList(createRecord("gap", outputPayload, eventType, key, changeTypeToOp(changeType)));
+        return createRecord("gap", outputPayload, eventType, key, changeTypeToOp(changeType));
     }
 
-    @SuppressWarnings("unchecked")
-    private Object extractCdcRecordId(Map<String, Object> cdcPayload, Map<String, Object> header) {
-        // Try payload.Id first
+    /**
+     * Every record the event is about: Salesforce sends one event when a transaction makes the same change to several
+     * records. A single null when the event names none (GAP_OVERFLOW).
+     */
+    private List<?> cdcRecordIds(Map<String, Object> cdcPayload, Map<String, Object> header) {
         Object id = cdcPayload.get("Id");
         if (id != null) {
-            return id;
+            return Collections.singletonList(id);
         }
-        // Fall back to recordIds[0]
-        Object recordIds = header.get("recordIds");
-        if (recordIds instanceof java.util.List) {
-            java.util.List<?> ids = (java.util.List<?>) recordIds;
-            if (!ids.isEmpty()) {
-                return ids.get(0);
-            }
+        if (header.get("recordIds") instanceof List<?> ids && !ids.isEmpty()) {
+            return ids;
         }
-        return null;
+        return Collections.singletonList(null);
     }
 
     private Map<String, Object> buildCdcPayload(Map<String, Object> cdcPayload,

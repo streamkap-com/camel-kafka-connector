@@ -287,6 +287,7 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
         // Drain native CDC events from provider-specific subscriber
         if (cdcSubscriber != null) {
             for (int i = 0; i < 100; i++) {
+                Map<String, Object> positionBefore = cdcPosition();
                 // One at a time: a record's offset must not cover events that come after it.
                 List<String> next = cdcSubscriber.drainEvents(1);
                 if (next.isEmpty()) {
@@ -312,10 +313,9 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
                         // All CDC records share one partition per channel so replayId
                         // tracks the latest position across all object types
                         Map<String, String> sourcePartition = Collections.singletonMap("cdc", "true");
-                        Map<String, Object> sourceOffset = new HashMap<>();
-                        for (Map.Entry<String, Long> rp : cdcSubscriber.getReplayPositions().entrySet()) {
-                            sourceOffset.put("replayId_" + rp.getKey(), rp.getValue());
-                        }
+                        // An event about several records counts as delivered only with its last one.
+                        boolean last = routed == routedRecords.get(routedRecords.size() - 1);
+                        Map<String, Object> sourceOffset = last ? cdcPosition() : positionBefore;
 
                         SourceRecord cdcRecord = new SourceRecord(
                                 sourcePartition, sourceOffset,
@@ -629,6 +629,12 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
             LOG.debug("Routed record to topic: {}, claim check: {}", routed.getTopic(), claimCheck);
             records.add(camelRecord);
         }
+    }
+
+    private Map<String, Object> cdcPosition() {
+        Map<String, Object> position = new HashMap<>();
+        cdcSubscriber.getReplayPositions().forEach((channel, replayId) -> position.put("replayId_" + channel, replayId));
+        return position;
     }
 
     private Map<String, Object> withFieldPrefix(Map<String, Object> fields) {
