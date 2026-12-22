@@ -10,13 +10,14 @@ import java.util.concurrent.CountDownLatch;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.IntStream;
+import java.util.stream.Collectors;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.Logger;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Configurator;
 import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -134,52 +135,20 @@ public class SnapshotCoordinatorTest {
     }
 
     @Test
-    void aRowReadBeforeItsRecordChangedIsNeverEmitted() throws Exception {
+    void aRowReadBeforeItsRecordChangedIsReadAgain() throws Exception {
         reader.rows.put("Account", 5);
         reader.canSelectRecords = true;
 
         start("Account");
         waitFor(() -> !log.find(EXPORTED, 1).isEmpty());
-        coordinator.recordChanged("Account", "0002", false);
-        coordinator.recordChanged("Account", "0003", true);
-        List<SnapshotRecord> records = drainUntilIdle();
+        coordinator.recordChanged("Account", "0002");
+        coordinator.recordChanged("Account", "0003");
+        reader.deleted = "0003";
+        Map<String, Object> versions = drainUntilIdle().stream()
+                .collect(Collectors.toMap(r -> String.valueOf(r.getKeyFields().get("Id")), r -> r.getData().get("version")));
 
-        assertEquals(List.of("0001", "0002", "0004", "0005"), ids(records).stream().sorted().toList(),
-                "updated: read again; deleted: dropped");
-        assertEquals("0002", ids(records).get(3));
-        assertEquals("read again", records.get(3).getData().get("version"));
-        assertEquals(List.of("4"), log.find(FINISHED, 1));
-    }
-
-    @Test
-    void everyChangedRecordIsReadAgainHoweverMany() throws Exception {
-        reader.rows.put("Account", 450);
-        reader.canSelectRecords = true;
-
-        start("Account");
-        waitFor(() -> log.find(EXPORTED, 1).contains("450"));
-        IntStream.rangeClosed(1, 450).forEach(i -> coordinator.recordChanged("Account", String.format("%04d", i), false));
-        List<SnapshotRecord> records = drainUntilIdle();
-
-        assertEquals(450, ids(records).stream().distinct().count());
-        assertTrue(records.stream().allMatch(r -> "read again".equals(r.getData().get("version"))));
-    }
-
-    @Test
-    void aRecordThatNeverStopsChangingDoesNotKeepTheSnapshotOpen() throws Exception {
-        reader.rows.put("Account", 1);
-        reader.canSelectRecords = true;
-
-        start("Account");
-        List<SnapshotRecord> records = new ArrayList<>();
-        waitFor(() -> {
-            coordinator.recordChanged("Account", "0001", false);
-            records.addAll(coordinator.drainRecords(100));
-            return !coordinator.hasActiveSnapshots();
-        });
-
-        assertEquals(List.of("0001"), ids(records));
-        assertEquals(List.of("1"), log.find(FINISHED, 1));
+        assertEquals(Map.of("0001", "first", "0002", "read again", "0004", "first", "0005", "first"), versions);
+        assertEquals(1, log.find(FINISHED, 1).size());
     }
 
     @Test
@@ -241,10 +210,6 @@ public class SnapshotCoordinatorTest {
         return records;
     }
 
-    private static List<String> ids(List<SnapshotRecord> records) {
-        return records.stream().map(r -> String.valueOf(r.getKeyFields().get("Id"))).toList();
-    }
-
     private static void waitFor(BooleanSupplier condition) throws Exception {
         long deadline = System.nanoTime() + 10_000_000_000L;
         while (!condition.getAsBoolean()) {
@@ -263,6 +228,7 @@ public class SnapshotCoordinatorTest {
         int transientFailures;
         boolean blockReads;
         boolean canSelectRecords;
+        volatile String deleted;
 
         @Override
         public List<Map<String, Object>> readChunk(String objectName, String afterKey, String endKey,
@@ -284,7 +250,7 @@ public class SnapshotCoordinatorTest {
             for (int i = 1; i <= rows.getOrDefault(objectName, 0) && chunk.size() < chunkSize; i++) {
                 String id = String.format("%04d", i);
                 if ((afterKey == null || id.compareTo(afterKey) > 0) && (endKey == null || id.compareTo(endKey) <= 0)
-                        && (condition == null || condition.contains(id))) {
+                        && !id.equals(deleted) && (condition == null || condition.contains(id))) {
                     chunk.add(new HashMap<>(Map.of("Id", id, "version", condition == null ? "first" : "read again")));
                 }
             }
@@ -332,7 +298,8 @@ public class SnapshotCoordinatorTest {
             start();
             Logger logger = (Logger) LogManager.getLogger(ObjectSnapshot.class);
             logger.addAppender(this);
-            logger.setLevel(Level.INFO); // after addAppender, which resets it
+            // In the configuration, not on the logger: Log4j resets a logger's own level whenever it reloads
+            Configurator.setLevel(ObjectSnapshot.class.getName(), Level.INFO);
         }
 
         void detach() {

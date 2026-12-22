@@ -115,8 +115,8 @@ public class SnapshotEngine {
     /**
      * Called for every routed change event before its record is emitted.
      */
-    public void recordChanged(String objectName, String recordId, boolean isDelete) {
-        coordinator.recordChanged(objectName, recordId, isDelete);
+    public void recordChanged(String objectName, String recordId) {
+        coordinator.recordChanged(objectName, recordId);
     }
 
     public boolean isInitialSnapshotDone() {

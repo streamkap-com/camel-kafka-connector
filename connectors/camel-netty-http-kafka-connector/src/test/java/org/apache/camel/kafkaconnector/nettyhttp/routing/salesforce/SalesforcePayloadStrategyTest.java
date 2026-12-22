@@ -138,6 +138,7 @@ public class SalesforcePayloadStrategyTest {
             assertEquals(List.of("001A", "001B", "001C"),
                     records.stream().map(r -> r.getKeyFields().get("Id")).toList(), changeType);
             assertEquals(1, records.stream().map(RoutedRecord::getOp).distinct().count());
+            assertFalse(records.get(0).getPayload().contains("001B"), "a row carries its own id, not the whole list");
         }
     }
 

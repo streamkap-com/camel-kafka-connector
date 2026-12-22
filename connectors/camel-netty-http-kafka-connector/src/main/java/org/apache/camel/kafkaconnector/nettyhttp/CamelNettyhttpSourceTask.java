@@ -581,9 +581,9 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
 
         // Check if we have enough free slots
         if (freeSlots.size() < routedRecords.size()) {
-            LOG.debug("Insufficient free slots ({}) for routed records ({}), will retry next poll",
-                    freeSlots.size(), routedRecords.size());
-            return;
+            // The exchange is already off the queue and is not offered again: the caller sends it to the DLQ
+            throw new PayloadRoutingException("Event routes to " + routedRecords.size() + " records but only "
+                    + freeSlots.size() + " can be in flight");
         }
 
         // Track reference count for fan-out
@@ -652,7 +652,7 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
         Object recordId = routed.getKeyFields().get(snapshotFieldPrefix + snapshotIdField);
         if (snapshotEngine != null && recordId != null) {
             snapshotEngine.recordChanged(routed.getTopic().substring(routerTopicPrefix.length()),
-                    String.valueOf(recordId), "d".equals(routed.getOp()));
+                    String.valueOf(recordId));
         }
     }
 

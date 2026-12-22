@@ -99,6 +99,19 @@ public class SalesforcePayloadStrategy implements PayloadRoutingStrategy {
             return handleUnknownType(payload, entityName);
         }
 
+        // Salesforce sends one event when a transaction makes the same change to several records: one event per record
+        if (header.get("recordIds") instanceof List<?> ids && ids.size() > 1) {
+            List<RoutedRecord> records = new ArrayList<>();
+            for (Object id : ids) {
+                Map<String, Object> ownHeader = new LinkedHashMap<>(header);
+                ownHeader.put("recordIds", Collections.singletonList(id));
+                Map<String, Object> ownPayload = new LinkedHashMap<>(cdcPayload);
+                ownPayload.put(CHANGE_EVENT_HEADER, ownHeader);
+                records.addAll(routeCdcEvent(payload, data, ownPayload));
+            }
+            return records;
+        }
+
         String changeType = (String) header.get("changeType");
         if (changeType == null) {
             changeType = "UNKNOWN";
@@ -109,6 +122,8 @@ public class SalesforcePayloadStrategy implements PayloadRoutingStrategy {
             return routeGapEvent(payload, data, cdcPayload, header, entityName, changeType);
         }
 
+        // Extract record ID
+        Object recordId = extractCdcRecordId(cdcPayload, header);
         String eventType = entityName + "." + changeType;
 
         // Build output payload
@@ -116,12 +131,9 @@ public class SalesforcePayloadStrategy implements PayloadRoutingStrategy {
 
         String topicSuffix = entityName;
         String idField = flattenDetail ? flattenDetailPrefix + "Id" : "Id";
-        List<RoutedRecord> records = new ArrayList<>();
-        for (Object recordId : cdcRecordIds(cdcPayload, header)) {
-            Map<String, Object> key = recordId != null ? keyOf(idField, recordId) : Collections.emptyMap();
-            records.add(createRecord(topicSuffix, outputPayload, eventType, key, changeTypeToOp(changeType)));
-        }
-        return records;
+        Map<String, Object> key = recordId != null ? keyOf(idField, recordId) : Collections.emptyMap();
+
+        return Collections.singletonList(createRecord(topicSuffix, outputPayload, eventType, key, changeTypeToOp(changeType)));
     }
 
     private List<RoutedRecord> routeGapEvent(Map<String, Object> payload,
@@ -129,14 +141,7 @@ public class SalesforcePayloadStrategy implements PayloadRoutingStrategy {
                                               Map<String, Object> cdcPayload,
                                               Map<String, Object> header,
                                               String entityName, String changeType) {
-        List<RoutedRecord> records = new ArrayList<>();
-        for (Object recordId : cdcRecordIds(cdcPayload, header)) {
-            records.add(gapRecord(recordId, header, entityName, changeType));
-        }
-        return records;
-    }
-
-    private RoutedRecord gapRecord(Object recordId, Map<String, Object> header, String entityName, String changeType) {
+        Object recordId = extractCdcRecordId(cdcPayload, header);
         String eventType = entityName + "." + changeType;
 
         Map<String, Object> outputPayload = new LinkedHashMap<>();
@@ -152,22 +157,25 @@ public class SalesforcePayloadStrategy implements PayloadRoutingStrategy {
 
         Map<String, Object> key = recordId != null ? keyOf("Id", recordId) : Collections.emptyMap();
 
-        return createRecord("gap", outputPayload, eventType, key, changeTypeToOp(changeType));
+        return Collections.singletonList(createRecord("gap", outputPayload, eventType, key, changeTypeToOp(changeType)));
     }
 
-    /**
-     * Every record the event is about: Salesforce sends one event when a transaction makes the same change to several
-     * records. A single null when the event names none (GAP_OVERFLOW).
-     */
-    private List<?> cdcRecordIds(Map<String, Object> cdcPayload, Map<String, Object> header) {
+    @SuppressWarnings("unchecked")
+    private Object extractCdcRecordId(Map<String, Object> cdcPayload, Map<String, Object> header) {
+        // Try payload.Id first
         Object id = cdcPayload.get("Id");
         if (id != null) {
-            return Collections.singletonList(id);
+            return id;
         }
-        if (header.get("recordIds") instanceof List<?> ids && !ids.isEmpty()) {
-            return ids;
+        // Fall back to recordIds[0]
+        Object recordIds = header.get("recordIds");
+        if (recordIds instanceof java.util.List) {
+            java.util.List<?> ids = (java.util.List<?>) recordIds;
+            if (!ids.isEmpty()) {
+                return ids.get(0);
+            }
         }
-        return Collections.singletonList(null);
+        return null;
     }
 
     private Map<String, Object> buildCdcPayload(Map<String, Object> cdcPayload,

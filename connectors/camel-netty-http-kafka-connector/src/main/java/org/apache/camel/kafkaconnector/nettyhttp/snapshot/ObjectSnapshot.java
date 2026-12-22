@@ -1,10 +1,7 @@
 package org.apache.camel.kafkaconnector.nettyhttp.snapshot;
 
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
-import java.util.Set;
-import java.util.TreeSet;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -19,8 +16,6 @@ import org.slf4j.LoggerFactory;
 class ObjectSnapshot {
 
     private static final Logger LOG = LoggerFactory.getLogger(ObjectSnapshot.class);
-    // A record that changes faster than it can be read must not keep the snapshot open forever.
-    private static final int MAX_READ_AGAIN_ROUNDS = 10;
 
     private final String objectName;
     private int openSegments;
@@ -31,9 +26,6 @@ class ObjectSnapshot {
 
     // Record id → when the change stream last delivered a change to it during this snapshot (System.nanoTime)
     private final Map<String, Long> changedAt = new HashMap<>();
-    private final Set<String> deleted = new TreeSet<>();
-    private final Set<String> toReadAgain = new TreeSet<>();
-    private int readAgainRounds;
 
     ObjectSnapshot(String objectName) {
         this.objectName = objectName;
@@ -57,53 +49,21 @@ class ObjectSnapshot {
     }
 
     /** The change stream delivered a change to a record, so any copy of it read earlier is out of date. */
-    synchronized void recordChanged(String recordId, boolean isDelete) {
-        if (ended) {
-            return;
-        }
-        changedAt.put(recordId, System.nanoTime());
-        if (isDelete) {
-            deleted.add(recordId);
-        } else {
-            deleted.remove(recordId);
+    synchronized void recordChanged(String recordId) {
+        if (!ended) {
+            changedAt.put(recordId, System.nanoTime());
         }
     }
 
-    /**
-     * poll() took a queued row. Returns false if it must not be emitted: the snapshot was stopped or failed, or the
-     * record changed after the row was read, so emitting it would undo the change. An updated record is read again,
-     * since a Salesforce update event carries only the changed fields.
-     *
-     * The object is finished only once the last row is taken, so a restart cannot lose rows of a "finished" object.
-     */
-    synchronized boolean takeRow(String recordId, long readAt) {
-        undelivered--;
-        if (ended) {
-            return false;
-        }
+    synchronized boolean changedSince(String recordId, long readAt) {
         Long changed = changedAt.get(recordId);
-        boolean lastRound = readAgainRounds >= MAX_READ_AGAIN_ROUNDS && !deleted.contains(recordId);
-        boolean current = changed == null || changed - readAt < 0 || lastRound;
-        if (!current) {
-            exported--;
-            if (!deleted.contains(recordId)) {
-                toReadAgain.add(recordId);
-            }
-        }
-        finishIfDone();
-        return current;
+        return changed != null && changed - readAt >= 0;
     }
 
-    /** The changed records to read again, once every other row is out; the caller must run them as one more segment. */
-    synchronized List<String> claimReadAgain() {
-        if (ended || openSegments > 0 || undelivered > 0 || toReadAgain.isEmpty()) {
-            return List.of();
-        }
-        List<String> ids = List.copyOf(toReadAgain);
-        toReadAgain.clear();
-        readAgainRounds++;
-        openSegments = 1;
-        return ids;
+    /** The object is finished only once poll() has its last row, so a restart cannot lose rows of a "finished" object. */
+    synchronized void rowDelivered() {
+        undelivered--;
+        finishIfDone();
     }
 
     synchronized void chunkExported(int rows) {
@@ -141,12 +101,10 @@ class ObjectSnapshot {
     private void end() {
         ended = true;
         changedAt.clear();
-        deleted.clear();
-        toReadAgain.clear();
     }
 
     private void finishIfDone() {
-        if (!ended && openSegments == 0 && undelivered == 0 && toReadAgain.isEmpty()) {
+        if (!ended && openSegments == 0 && undelivered == 0) {
             end();
             LOG.info("Finished exporting {} records for table '{}'", exported, objectName);
         }

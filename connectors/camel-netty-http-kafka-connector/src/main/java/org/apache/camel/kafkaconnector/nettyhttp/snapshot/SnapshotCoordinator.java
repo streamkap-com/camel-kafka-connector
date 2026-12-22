@@ -54,9 +54,6 @@ public class SnapshotCoordinator {
     private static final int MAX_READ_ATTEMPTS = 6;
     private static final long DEFAULT_RETRY_DELAY_MS = 2000;
 
-    // Ids per re-read query, which keeps the query URL well under Salesforce's length limit.
-    private static final int READ_AGAIN_BATCH = 200;
-
     private record QueuedRecord(ObjectSnapshot object, SnapshotRecord record, long readAt) { }
 
     // Output buffer: snapshot records ready to be consumed by poll(). Bounded to prevent OOM.
@@ -203,29 +200,12 @@ public class SnapshotCoordinator {
     }
 
     /**
-     * The change stream is about to deliver a change to this record. Called from poll(), so rows drained later cannot
-     * overwrite it with an older copy.
+     * The change stream is about to deliver a change to this record. Called from poll(), like drainRecords.
      */
-    public void recordChanged(String objectName, String recordId, boolean isDelete) {
+    public void recordChanged(String objectName, String recordId) {
         ObjectSnapshot object = objectSnapshots.get(objectName);
         if (object != null && chunkReader.recordsCondition(List.of(recordId)) != null) {
-            object.recordChanged(recordId, isDelete);
-        }
-    }
-
-    private void readChangedRecordsAgain(ObjectSnapshot object, String objectName) {
-        List<String> ids = object.claimReadAgain();
-        if (ids.isEmpty()) {
-            return;
-        }
-        int batches = (ids.size() + READ_AGAIN_BATCH - 1) / READ_AGAIN_BATCH;
-        object.setSegments(batches);
-        LOG.info("Reading {} records of {} again: they changed during the snapshot", ids.size(), objectName);
-        for (int i = 0; i < batches; i++) {
-            List<String> batch = ids.subList(i * READ_AGAIN_BATCH, Math.min(ids.size(), (i + 1) * READ_AGAIN_BATCH));
-            // Indexes after the object's own segments, so no two running segments share an id.
-            submitSegment(object, new SnapshotSegment(objectName, maxThreads + i, null, null, "read-again",
-                    SnapshotType.INCREMENTAL, chunkReader.recordsCondition(batch)), chunkSize);
+            object.recordChanged(recordId);
         }
     }
 
@@ -235,18 +215,58 @@ public class SnapshotCoordinator {
      */
     public List<SnapshotRecord> drainRecords(int maxRecords) {
         List<SnapshotRecord> records = new ArrayList<>();
-        while (records.size() < maxRecords) {
+        Map<ObjectSnapshot, Map<String, SnapshotRecord>> outdated = new LinkedHashMap<>();
+        for (int i = 0; i < maxRecords; i++) {
             QueuedRecord queued = outputQueue.poll();
             if (queued == null) {
                 break;
             }
-            String recordId = String.valueOf(queued.record().getKeyFields().get(chunkReader.getIdFieldName()));
-            if (queued.object().takeRow(recordId, queued.readAt())) {
-                records.add(queued.record());
+            ObjectSnapshot object = queued.object();
+            if (object.isEnded()) {
+                continue; // stopped or failed: changes are no longer tracked, so the row may be out of date
             }
-            readChangedRecordsAgain(queued.object(), queued.record().getObjectName());
+            String recordId = String.valueOf(queued.record().getKeyFields().get(chunkReader.getIdFieldName()));
+            if (object.changedSince(recordId, queued.readAt())) {
+                outdated.computeIfAbsent(object, o -> new LinkedHashMap<>()).put(recordId, queued.record());
+            } else {
+                records.add(queued.record());
+                object.rowDelivered();
+            }
+        }
+        outdated.forEach((object, rows) -> records.addAll(readAgain(object, rows)));
+        return records;
+    }
+
+    /**
+     * Rows whose record changed after they were read: emitting them would undo the change. Reading them again here, on
+     * the thread that also emits the changes, cannot miss one; a deleted record is simply not found. They cannot just be
+     * dropped, since a Salesforce update event carries only the changed fields.
+     */
+    private List<SnapshotRecord> readAgain(ObjectSnapshot object, Map<String, SnapshotRecord> rows) {
+        List<SnapshotRecord> records = new ArrayList<>();
+        String objectName = rows.values().iterator().next().getObjectName();
+        try {
+            String condition = chunkReader.recordsCondition(List.copyOf(rows.keySet()));
+            for (Map<String, Object> data : readWithRetry(object, objectName,
+                    () -> chunkReader.readChunk(objectName, null, null, rows.size(), condition))) {
+                SnapshotRecord old = rows.get(String.valueOf(data.get(chunkReader.getIdFieldName())));
+                records.add(snapshotRecord(objectName, data, old.getKeyFields(), old.getSourcePartition(), old.getSourceOffset()));
+            }
+            rows.values().forEach(row -> object.rowDelivered());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            object.fail("interrupted");
+        } catch (Exception e) {
+            object.fail(String.valueOf(e.getMessage()));
         }
         return records;
+    }
+
+    private static SnapshotRecord snapshotRecord(String objectName, Map<String, Object> data, Map<String, Object> keyFields,
+                                                 Map<String, String> partition, Map<String, Object> offset) {
+        data.put("__changeType", "SNAPSHOT");
+        data.put("__deleted", false);
+        return new SnapshotRecord(objectName, data, keyFields, partition, offset);
     }
 
     public boolean hasActiveSnapshots() {
@@ -394,7 +414,6 @@ public class SnapshotCoordinator {
                     context.closeWindow();
                     context.complete();
                     object.segmentCompleted();
-                    readChangedRecordsAgain(object, segment.getObjectName());
                     break;
                 }
 
@@ -421,12 +440,8 @@ public class SnapshotCoordinator {
                     Map<String, Object> keyFields = new java.util.LinkedHashMap<>();
                     keyFields.put(idFieldName, entry.getKey());
 
-                    Map<String, Object> recordData = entry.getValue();
-                    recordData.put("__changeType", "SNAPSHOT");
-                    recordData.put("__deleted", false);
-
-                    SnapshotRecord snapshotRecord = new SnapshotRecord(
-                            segment.getObjectName(), recordData, keyFields,
+                    SnapshotRecord snapshotRecord = snapshotRecord(
+                            segment.getObjectName(), entry.getValue(), keyFields,
                             sourcePartition, sourceOffset);
                     object.rowQueued();
                     outputQueue.put(new QueuedRecord(object, snapshotRecord, readAt));

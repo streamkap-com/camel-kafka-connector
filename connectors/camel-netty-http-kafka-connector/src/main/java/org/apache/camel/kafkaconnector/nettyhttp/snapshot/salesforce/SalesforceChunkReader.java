@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -181,6 +182,9 @@ public class SalesforceChunkReader implements ChunkReader {
             boundaries = splitIdRange(minKey, maxKey, numSegments);
             boundaries = rebalanceIfSkewed(objectName, minKey, maxKey, boundaries, numSegments, additionalCondition);
         }
+
+        // Interpolated Ids can come out of order, and segments cut at unordered boundaries read the same rows twice.
+        boundaries = new ArrayList<>(new TreeSet<>(boundaries));
 
         LOG.info("Segment boundaries for {} ({} segments, {} rows): {}",
                 objectName, boundaries.size() + 1, totalCount, boundaries);

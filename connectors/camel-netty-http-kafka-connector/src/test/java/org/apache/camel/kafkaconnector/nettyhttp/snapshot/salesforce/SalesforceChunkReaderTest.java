@@ -27,7 +27,9 @@ public class SalesforceChunkReaderTest {
             String body = "{\"access_token\":\"t\",\"instance_url\":\"" + url + "\"}";
             if (query != null) {
                 queries.add(query.substring("q=".length()).replace('+', ' '));
-                body = "{\"records\":[]}";
+                body = query.contains("COUNT()") ? "{\"totalSize\":12000,\"records\":[]}"
+                        : query.contains("SELECT+Id") ? "{\"records\":[{\"Id\":\"" + (query.contains("DESC") ? "12000" : "00001") + "\"}]}"
+                        : "{\"records\":[]}";
             }
             byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(200, bytes.length);
@@ -41,6 +43,14 @@ public class SalesforceChunkReaderTest {
     @AfterEach
     void tearDown() {
         server.stop(0);
+    }
+
+    @Test
+    void segmentBoundariesAreInOrder() throws Exception {
+        List<String> boundaries = reader.getSegmentBoundaries("Account", 4, null);
+
+        assertEquals(3, boundaries.size());
+        assertEquals(boundaries.stream().sorted().toList(), boundaries);
     }
 
     @Test
