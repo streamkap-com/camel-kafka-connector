@@ -152,6 +152,19 @@ public class SnapshotCoordinatorTest {
     }
 
     @Test
+    void aRowReadBeforeItsRecordChangedIsLeftOutWhenChangesCarryTheWholeRecord() throws Exception {
+        reader.rows.put("Account", 5);
+
+        start("Account");
+        waitFor(() -> !log.find(EXPORTED, 1).isEmpty());
+        coordinator.recordChanged("Account", "0002");
+
+        assertEquals(List.of("0001", "0003", "0004", "0005"),
+                drainUntilIdle().stream().map(r -> r.getKeyFields().get("Id")).sorted().toList());
+        assertEquals(1, log.find(FINISHED, 1).size());
+    }
+
+    @Test
     void rowsStillQueuedWhenASnapshotIsStoppedAreDropped() throws Exception {
         reader.rows.put("Account", 5);
 

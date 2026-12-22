@@ -47,8 +47,8 @@ public interface ChunkReader {
                                        String additionalCondition) throws Exception;
 
     /**
-     * A condition for readChunk that selects these records only, or null if the source cannot: a record that changed
-     * while its object was being read is then not read again.
+     * A condition for readChunk that selects these records only, used to read a record again when it changed after it
+     * was read. Null if a change event carries the whole record: the older copy is then left out instead.
      */
     default String recordsCondition(List<String> recordIds) {
         return null;

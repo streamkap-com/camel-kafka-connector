@@ -93,11 +93,6 @@ public class ChunkReaderFactory {
     private static ChunkReader createStripeReader(Map<String, String> config) {
         String apiKey = config.getOrDefault("camel.source.snapshot.stripe.api.key", "");
 
-        if (apiKey.isEmpty()) {
-            LOG.warn("Stripe snapshot API key not configured. Snapshot will not work.");
-            return null;
-        }
-
         StripeAuthClient authClient = new StripeAuthClient(apiKey);
         return new StripeChunkReader(authClient);
     }
