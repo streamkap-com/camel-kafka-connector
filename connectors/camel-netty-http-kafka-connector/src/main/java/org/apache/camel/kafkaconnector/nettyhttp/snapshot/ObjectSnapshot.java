@@ -19,6 +19,8 @@ import org.slf4j.LoggerFactory;
 class ObjectSnapshot {
 
     private static final Logger LOG = LoggerFactory.getLogger(ObjectSnapshot.class);
+    // A record that changes faster than it can be read must not keep the snapshot open forever.
+    private static final int MAX_READ_AGAIN_ROUNDS = 10;
 
     private final String objectName;
     private int openSegments;
@@ -31,6 +33,7 @@ class ObjectSnapshot {
     private final Map<String, Long> changedAt = new HashMap<>();
     private final Set<String> deleted = new TreeSet<>();
     private final Set<String> toReadAgain = new TreeSet<>();
+    private int readAgainRounds;
 
     ObjectSnapshot(String objectName) {
         this.objectName = objectName;
@@ -67,15 +70,20 @@ class ObjectSnapshot {
     }
 
     /**
-     * poll() took a queued row. Returns false if the record changed after the row was read: emitting it would undo the
-     * change. An updated record is read again, since a Salesforce update event carries only the changed fields.
+     * poll() took a queued row. Returns false if it must not be emitted: the snapshot was stopped or failed, or the
+     * record changed after the row was read, so emitting it would undo the change. An updated record is read again,
+     * since a Salesforce update event carries only the changed fields.
      *
      * The object is finished only once the last row is taken, so a restart cannot lose rows of a "finished" object.
      */
     synchronized boolean takeRow(String recordId, long readAt) {
         undelivered--;
+        if (ended) {
+            return false;
+        }
         Long changed = changedAt.get(recordId);
-        boolean current = changed == null || changed - readAt < 0;
+        boolean lastRound = readAgainRounds >= MAX_READ_AGAIN_ROUNDS && !deleted.contains(recordId);
+        boolean current = changed == null || changed - readAt < 0 || lastRound;
         if (!current) {
             exported--;
             if (!deleted.contains(recordId)) {
@@ -93,6 +101,7 @@ class ObjectSnapshot {
         }
         List<String> ids = List.copyOf(toReadAgain);
         toReadAgain.clear();
+        readAgainRounds++;
         openSegments = 1;
         return ids;
     }
@@ -112,7 +121,7 @@ class ObjectSnapshot {
     /** One failed segment fails the object: its rows are incomplete, so the other segments stop too. */
     synchronized void fail(String reason) {
         if (!ended) {
-            ended = true;
+            end();
             LOG.error("Snapshotting of table '{}' failed: {}", objectName,
                     String.valueOf(reason).replaceAll("\\s+", " "));
         }
@@ -120,7 +129,7 @@ class ObjectSnapshot {
 
     synchronized void stop() {
         if (!ended) {
-            ended = true;
+            end();
             LOG.info("Snapshot of {} stopped by request", objectName);
         }
     }
@@ -129,9 +138,16 @@ class ObjectSnapshot {
         return ended;
     }
 
+    private void end() {
+        ended = true;
+        changedAt.clear();
+        deleted.clear();
+        toReadAgain.clear();
+    }
+
     private void finishIfDone() {
         if (!ended && openSegments == 0 && undelivered == 0 && toReadAgain.isEmpty()) {
-            ended = true;
+            end();
             LOG.info("Finished exporting {} records for table '{}'", exported, objectName);
         }
     }

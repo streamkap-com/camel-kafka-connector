@@ -70,6 +70,8 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
     private String routerTopicPrefix = "";
     private Map<String, List<String>> snapshotFanoutMap = Collections.emptyMap();
     private String snapshotIdField = "id";
+    // Salesforce change events carry this before every field name, the key's included; snapshot rows must match them.
+    private String snapshotFieldPrefix = "";
     private SourceDlqProducer dlqProducer;
     private SnapshotEngine snapshotEngine;
     private CdcSubscriber cdcSubscriber;
@@ -117,6 +119,9 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
             this.snapshotFanoutMap = buildFanoutMap(fanoutFields);
             boolean flattenDetail = config.getBoolean(CamelNettyhttpSourceConnectorConfig.CAMEL_SOURCE_PAYLOAD_ROUTER_FLATTEN_DETAIL_CONF);
             String flattenDetailPrefix = config.getString(CamelNettyhttpSourceConnectorConfig.CAMEL_SOURCE_PAYLOAD_ROUTER_FLATTEN_DETAIL_PREFIX_CONF);
+            if ("salesforce".equalsIgnoreCase(routerType) && flattenDetail && flattenDetailPrefix != null) {
+                this.snapshotFieldPrefix = flattenDetailPrefix;
+            }
             boolean includeEvent = config.getBoolean(CamelNettyhttpSourceConnectorConfig.CAMEL_SOURCE_PAYLOAD_ROUTER_INCLUDE_EVENT_CONF);
 
             // Allowed objects filter (from topic.include.list.user.defined)
@@ -378,7 +383,7 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
     private SourceRecord snapshotRecordToSourceRecord(SnapshotRecord sr) {
         String payload;
         try {
-            payload = OBJECT_MAPPER.writeValueAsString(sr.getData());
+            payload = OBJECT_MAPPER.writeValueAsString(withFieldPrefix(sr.getData()));
         } catch (Exception e) {
             throw new ConnectException("Failed to serialize snapshot record", e);
         }
@@ -388,7 +393,7 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
         Schema keySchema = null;
         Object key = null;
         if (sr.hasKey()) {
-            Struct keyStruct = buildKeyStruct(sr.getObjectName() + "_key", sr.getKeyFields());
+            Struct keyStruct = buildKeyStruct(sr.getObjectName() + "_key", withFieldPrefix(sr.getKeyFields()));
             keySchema = keyStruct.schema();
             key = keyStruct;
         }
@@ -626,9 +631,19 @@ public class CamelNettyhttpSourceTask extends CamelSourceTask {
         }
     }
 
+    private Map<String, Object> withFieldPrefix(Map<String, Object> fields) {
+        if (snapshotFieldPrefix.isEmpty()) {
+            return fields;
+        }
+        Map<String, Object> prefixed = new java.util.LinkedHashMap<>();
+        // Our own metadata (__changeType, __deleted) has no prefix in change events either.
+        fields.forEach((name, value) -> prefixed.put(name.startsWith("__") ? name : snapshotFieldPrefix + name, value));
+        return prefixed;
+    }
+
     /** Tell a running snapshot that a record changed, so it does not emit an older copy of it afterwards. */
     private void noteChange(RoutedRecord routed) {
-        Object recordId = routed.getKeyFields().get(snapshotIdField);
+        Object recordId = routed.getKeyFields().get(snapshotFieldPrefix + snapshotIdField);
         if (snapshotEngine != null && recordId != null) {
             snapshotEngine.recordChanged(routed.getTopic().substring(routerTopicPrefix.length()),
                     String.valueOf(recordId), "d".equals(routed.getOp()));

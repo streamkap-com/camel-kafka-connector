@@ -1,6 +1,7 @@
 package org.apache.camel.kafkaconnector.nettyhttp.snapshot;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -8,6 +9,7 @@ import java.util.Map;
 import java.util.Properties;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
@@ -24,10 +26,25 @@ public class SnapshotSignalConsumer {
 
     private static final Logger LOG = LoggerFactory.getLogger(SnapshotSignalConsumer.class);
 
-    private final KafkaConsumer<String, String> consumer;
+    // Streamkap marks a snapshot that has not started after 15 minutes as failed, so an older request is dead. Without
+    // this, a source that could not read signals before would run every request still in the topic on its first start.
+    private static final Duration MAX_REQUEST_AGE = Duration.ofMinutes(15);
+
+    private final Consumer<String, String> consumer;
     private final ObjectMapper objectMapper;
 
     public SnapshotSignalConsumer(String bootstrapServers, String signalTopic, String groupId) {
+        this(new KafkaConsumer<>(consumerProps(bootstrapServers, groupId)), signalTopic);
+        LOG.info("Snapshot signal consumer initialized, topic: {}, group: {}, bootstrap: {}", signalTopic, groupId, bootstrapServers);
+    }
+
+    SnapshotSignalConsumer(Consumer<String, String> consumer, String signalTopic) {
+        this.consumer = consumer;
+        this.consumer.subscribe(Collections.singletonList(signalTopic));
+        this.objectMapper = new ObjectMapper();
+    }
+
+    private static Properties consumerProps(String bootstrapServers, String groupId) {
         Properties props = new Properties();
         props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(ConsumerConfig.GROUP_ID_CONFIG, groupId);
@@ -36,12 +53,7 @@ public class SnapshotSignalConsumer {
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
         props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, "true");
         props.put(ConsumerConfig.MAX_POLL_RECORDS_CONFIG, "10");
-
-        this.consumer = new KafkaConsumer<>(props);
-        this.consumer.subscribe(Collections.singletonList(signalTopic));
-        this.objectMapper = new ObjectMapper();
-
-        LOG.info("Snapshot signal consumer initialized, topic: {}, group: {}, bootstrap: {}", signalTopic, groupId, bootstrapServers);
+        return props;
     }
 
     @SuppressWarnings("unchecked")
@@ -55,7 +67,10 @@ public class SnapshotSignalConsumer {
                 try {
                     Map<String, Object> signalData = objectMapper.readValue(record.value(), Map.class);
                     SnapshotSignal signal = parseSignal(signalData);
-                    if (signal != null) {
+                    if (signal != null && "execute-snapshot".equals(signal.getType())
+                            && record.timestamp() < System.currentTimeMillis() - MAX_REQUEST_AGE.toMillis()) {
+                        LOG.warn("Ignoring a snapshot request from {}: {}", Instant.ofEpochMilli(record.timestamp()), signal);
+                    } else if (signal != null) {
                         signals.add(signal);
                         LOG.info("Received snapshot signal: {}", signal);
                     }

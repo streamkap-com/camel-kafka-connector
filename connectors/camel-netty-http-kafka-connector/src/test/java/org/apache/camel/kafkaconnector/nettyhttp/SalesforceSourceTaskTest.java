@@ -10,7 +10,9 @@ import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -20,6 +22,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.apache.kafka.connect.source.SourceTaskContext;
 import org.apache.kafka.connect.storage.OffsetStorageReader;
@@ -40,6 +43,8 @@ public class SalesforceSourceTaskTest {
     private final ObjectMapper mapper = new ObjectMapper();
     private final CamelNettyhttpSourceTask task = new CamelNettyhttpSourceTask();
     private HttpServer salesforce;
+    private final CountDownLatch allRowsRead = new CountDownLatch(1);
+    private List<String> events = List.of();
     private String url;
 
     @BeforeEach
@@ -63,6 +68,7 @@ public class SalesforceSourceTaskTest {
 
     @Test
     void changeEventsStreamWithoutWaitingForWebhookRequestsAndEachOffsetCoversOnlyEventsUpToItsOwn() throws Exception {
+        events = IntStream.rangeClosed(1, EVENTS).mapToObj(i -> event(i, "00001")).toList();
         task.start(props(Map.of("camel.source.cdc.enabled", "true",
                 "camel.source.cdc.channels", "/data/AccountChangeEvent")));
         List<SourceRecord> records = new ArrayList<>(poll(1));
@@ -83,6 +89,27 @@ public class SalesforceSourceTaskTest {
         List<SourceRecord> records = poll(ROWS);
 
         assertEquals(ROWS, records.stream().map(SourceRecord::key).distinct().count());
+    }
+
+    @Test
+    void aSnapshotRowMatchesItsChangeEventsAndNeverFollowsThemWithAnOlderCopy() throws Exception {
+        events = List.of(event(1, "00999"));
+        task.start(props(Map.of("camel.source.cdc.enabled", "true",
+                "camel.source.cdc.channels", "/data/AccountChangeEvent",
+                "camel.source.payload.router.flatten.detail", "true",
+                "camel.source.payload.router.flatten.detail.prefix", "sf_",
+                "camel.source.snapshot.mode", "initial", "camel.source.snapshot.objects", "Account",
+                "camel.source.snapshot.chunk.size", "200", "camel.source.snapshot.chunk.delay.ms", "0")));
+        assertTrue(allRowsRead.await(10, TimeUnit.SECONDS));
+
+        List<SourceRecord> records = poll(ROWS + 1);
+
+        List<SourceRecord> changed = records.stream()
+                .filter(r -> "00999".equals(((Struct) r.key()).get("sf_Id"))).toList();
+        assertEquals(2, changed.size());
+        assertTrue(changed.get(0).value().toString().contains("\"sf_Name\":\"changed\""));
+        assertTrue(changed.get(1).value().toString().contains("\"sf_Name\":\"read again\""));
+        assertTrue(changed.get(1).value().toString().contains("\"__deleted\":false"));
     }
 
     private List<SourceRecord> poll(int count) {
@@ -121,11 +148,19 @@ public class SalesforceSourceTaskTest {
             reply(exchange, "{\"totalSize\":" + ROWS + ",\"records\":[]}");
             return;
         }
+        if (soql.contains("Id IN ('00999')")) {
+            reply(exchange, soql.contains("Id > ") ? "{\"records\":[]}"
+                    : "{\"records\":[{\"Id\":\"00999\",\"Name\":\"read again\"}]}");
+            return;
+        }
         Matcher after = AFTER.matcher(soql);
         int first = after.find() ? Integer.parseInt(after.group(1)) + 1 : 1;
         int limit = Integer.parseInt(soql.substring(soql.lastIndexOf(' ') + 1));
         reply(exchange, "{\"records\":[" + IntStream.range(first, Math.min(first + limit, ROWS + 1))
-                .mapToObj(i -> String.format("{\"Id\":\"%05d\"}", i)).collect(Collectors.joining(",")) + "]}");
+                .mapToObj(i -> String.format("{\"Id\":\"%05d\",\"Name\":\"first\"}", i)).collect(Collectors.joining(",")) + "]}");
+        if (first > ROWS) {
+            allRowsRead.countDown();
+        }
     }
 
     private void cometd(HttpExchange exchange) throws IOException {
@@ -138,15 +173,15 @@ public class SalesforceSourceTaskTest {
                 Thread.currentThread().interrupt();
             }
         }
-        String events = "/meta/subscribe".equals(channel)
-                ? IntStream.rangeClosed(1, EVENTS).mapToObj(i -> "," + event(i)).collect(Collectors.joining()) : "";
-        reply(exchange, "[{\"channel\":\"" + channel + "\",\"successful\":true,\"clientId\":\"c\"}" + events + "]");
+        String queued = "/meta/subscribe".equals(channel)
+                ? events.stream().map(e -> "," + e).collect(Collectors.joining()) : "";
+        reply(exchange, "[{\"channel\":\"" + channel + "\",\"successful\":true,\"clientId\":\"c\"}" + queued + "]");
     }
 
-    private static String event(int replayId) {
+    private static String event(int replayId, String recordId) {
         return "{\"channel\":\"/data/AccountChangeEvent\",\"data\":{\"event\":{\"replayId\":" + replayId + "},"
-                + "\"payload\":{\"Name\":\"n\",\"ChangeEventHeader\":{\"entityName\":\"Account\",\"changeType\":\"UPDATE\","
-                + "\"recordIds\":[\"0000" + replayId + "\"]}}}}";
+                + "\"payload\":{\"Name\":\"changed\",\"ChangeEventHeader\":{\"entityName\":\"Account\",\"changeType\":\"UPDATE\","
+                + "\"recordIds\":[\"" + recordId + "\"]}}}}";
     }
 
     private static void reply(HttpExchange exchange, String body) throws IOException {

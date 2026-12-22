@@ -10,6 +10,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.IntStream;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -151,6 +152,48 @@ public class SnapshotCoordinatorTest {
     }
 
     @Test
+    void everyChangedRecordIsReadAgainHoweverMany() throws Exception {
+        reader.rows.put("Account", 450);
+        reader.canSelectRecords = true;
+
+        start("Account");
+        waitFor(() -> log.find(EXPORTED, 1).contains("450"));
+        IntStream.rangeClosed(1, 450).forEach(i -> coordinator.recordChanged("Account", String.format("%04d", i), false));
+        List<SnapshotRecord> records = drainUntilIdle();
+
+        assertEquals(450, ids(records).stream().distinct().count());
+        assertTrue(records.stream().allMatch(r -> "read again".equals(r.getData().get("version"))));
+    }
+
+    @Test
+    void aRecordThatNeverStopsChangingDoesNotKeepTheSnapshotOpen() throws Exception {
+        reader.rows.put("Account", 1);
+        reader.canSelectRecords = true;
+
+        start("Account");
+        List<SnapshotRecord> records = new ArrayList<>();
+        waitFor(() -> {
+            coordinator.recordChanged("Account", "0001", false);
+            records.addAll(coordinator.drainRecords(100));
+            return !coordinator.hasActiveSnapshots();
+        });
+
+        assertEquals(List.of("0001"), ids(records));
+        assertEquals(List.of("1"), log.find(FINISHED, 1));
+    }
+
+    @Test
+    void rowsStillQueuedWhenASnapshotIsStoppedAreDropped() throws Exception {
+        reader.rows.put("Account", 5);
+
+        start("Account");
+        waitFor(() -> !log.find(EXPORTED, 1).isEmpty());
+        coordinator.stopSnapshot(List.of("Account"));
+
+        assertTrue(coordinator.drainRecords(100).isEmpty(), "a later change could no longer be told from an older row");
+    }
+
+    @Test
     void aPausedSnapshotContinuesAfterResume() throws Exception {
         reader.rows.put("Account", 25);
         reader.blockReads = true;
@@ -160,6 +203,8 @@ public class SnapshotCoordinatorTest {
         coordinator.pauseSnapshots(List.of("Account"));
         reader.release.countDown();
         waitFor(() -> !log.find(EXPORTED, 1).isEmpty());
+        Thread.sleep(100);
+        assertEquals(List.of("10"), log.find(EXPORTED, 1), "nothing more is read while paused");
         coordinator.resumeSnapshots(List.of("Account"));
 
         assertEquals(25, drainUntilIdle().size());
